@@ -1,20 +1,40 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { randomUUID } from 'node:crypto'
-import express from 'express'
-import cors from 'cors'
-import mongoose from 'mongoose'
-import bcrypt from 'bcryptjs'
-import jwt from 'jsonwebtoken'
-import { env } from './config/env.js'
-import { createStudentRouter } from './routes/student.js'
-import { Student, StudentSession } from './models/student.js'
-import { InternshipBatch, BatchEnrollment, initializeLearningModels } from './models/learning.js'
-import { hashToken, studentCookieOptions, studentCookieName } from './middleware/student-auth.js'
-import { contentVideoPublicRoutes } from './routes/content-videos.js'
-import adminRoutes from './routes/admin.js'
-import { liveClasses } from './config/live-classes.js'
-import { passwordError } from '../shared/student.js'
+import os from 'node:os'
+import path from 'node:path'
+
+if (process.env.MONGODB_URI || process.env.INNOVIX_REQUIRE_EXPLICIT_MONGO === 'true') {
+  throw new Error('Test requires a test-owned disposable MongoMemoryReplSet and refuses external MongoDB URIs')
+}
+for (const key of Object.keys(process.env)) {
+  if (/MONGODB|MONGOMS|RAZORPAY|PAYMENT|DOTENV/i.test(key)) delete process.env[key]
+}
+process.env.DOTENV_CONFIG_PATH = path.join(os.tmpdir(), `innovix-no-env-${randomUUID()}`)
+process.env.DOTENV_CONFIG_OVERRIDE = 'false'
+process.env.NODE_ENV = 'test'
+process.env.RUN_STARTUP_INITIALIZATION = 'false'
+process.env.MONGOMS_RUNTIME_DOWNLOAD = 'false'
+process.env.JWT_SECRET = 'isolated-test-jwt-secret-0123456789abcdef'
+process.env.CLIENT_URL = 'http://127.0.0.1:5174'
+
+const [{ default: express }, { default: cors }, { default: mongoose }, { default: bcrypt }, { default: jwt }, { MongoMemoryReplSet }] = await Promise.all([
+  import('express'),
+  import('cors'),
+  import('mongoose'),
+  import('bcryptjs'),
+  import('jsonwebtoken'),
+  import('mongodb-memory-server'),
+])
+const { env } = await import('./config/env.js')
+const { createStudentRouter } = await import('./routes/student.js')
+const { Student, StudentSession } = await import('./models/student.js')
+const { InternshipBatch, BatchEnrollment, initializeLearningModels } = await import('./models/learning.js')
+const { hashToken, studentCookieOptions, studentCookieName } = await import('./middleware/student-auth.js')
+const { contentVideoPublicRoutes } = await import('./routes/content-videos.js')
+const adminRoutes = (await import('./routes/admin.js')).default
+const { InternshipDomain } = await import('./models/management.js')
+const { passwordError } = await import('../shared/student.js')
 
 test('new student passwords enforce composition, weak-pattern protection and confirmation', () => {
   for (const password of ['Manoj@2026', 'Innovix#26A', 'Learn@Code9', 'Student#84X', 'Build&Grow26A', 'R8!mV2#z', 'R8!mV2#z'.repeat(9)]) {
@@ -28,13 +48,18 @@ test('new student passwords enforce composition, weak-pattern protection and con
 
 test('student registration, login, sessions, CSRF, reset, domain access and admin separation', async () => {
   const dbName = `ist_${randomUUID().replaceAll('-', '')}`
-  let server
+  let server, mongo, ownedMongo = false
   let capturedToken
   const emails = []
   let deviceCookie = ''
   try {
-    assert.ok(env.mongoUri && env.jwtSecret, 'MongoDB and JWT configuration required')
-    await mongoose.connect(env.mongoUri, { dbName, serverSelectionTimeoutMS: 15000 })
+    mongo = await MongoMemoryReplSet.create({ replSet: { count: 1, ip: '127.0.0.1' } })
+    const mongoUri = mongo.getUri()
+    assert.match(mongoUri, /^mongodb:\/\/127\.0\.0\.1:\d+\//)
+    ownedMongo = Boolean(mongo.servers?.length && mongoUri)
+    assert.equal(ownedMongo, true)
+    assert.ok(env.jwtSecret, 'JWT configuration required')
+    await mongoose.connect(mongoUri, { dbName, serverSelectionTimeoutMS: 10000 })
     await initializeLearningModels()
     await Promise.all([Student.init(), StudentSession.init()])
     const app = express()
@@ -100,6 +125,8 @@ test('student registration, login, sessions, CSRF, reset, domain access and admi
     const unapprovedDashboard = (await request('/student/dashboard', 'GET', undefined, headers)).data
     assert.equal(unapprovedDashboard.liveClassUrl, null, 'A registered account has no live-class access before enrollment')
     assert.equal(unapprovedDashboard.recordedClassesAvailable, false)
+    const meetingUrl = 'https://example.test/isolated-content-class'
+    await InternshipDomain.create({ name: fixture.internshipDomain, active: true, liveClassEnabled: true, classActive: true, recordedClassesEnabled: true, meetingUrl })
     const batch = await InternshipBatch.create({ name: 'Approved Content Batch', domain: fixture.internshipDomain, code: 'AUTH-APPROVED', startDate: new Date(Date.now() - 86400000), endDate: new Date(Date.now() + 30 * 86400000), mentor: 'Test Mentor', maxStudents: 5, status: 'Active', enabled: true })
     const enrollment = await BatchEnrollment.create({ student: record._id, batch: batch._id })
     const unpaid = (await request('/student/dashboard', 'GET', undefined, headers)).data
@@ -108,7 +135,7 @@ test('student registration, login, sessions, CSRF, reset, domain access and admi
     // Isolated fixture only: provider verification is exercised by razorpay-test.test.js.
     await BatchEnrollment.updateOne({ _id: enrollment._id }, { $set: { testPayment: { status: 'Paid', orderId: 'order_fixture', paymentId: 'pay_fixture', amount: 49900, currency: 'INR', verifiedAt: new Date() } } })
     const dashboard = (await request('/student/dashboard', 'GET', undefined, headers)).data
-    assert.equal(dashboard.liveClassUrl, liveClasses.find((item) => item.name === 'Content Creation').meetLink)
+    assert.equal(dashboard.liveClassUrl, meetingUrl)
     assert.equal(dashboard.recordedClassesAvailable, true)
     assert.equal((await request('/content-creation/videos', 'GET', undefined, headers)).status, 200)
     assert.equal((await request('/admin/projects', 'GET', undefined, headers)).status, 401)
@@ -183,8 +210,11 @@ test('student registration, login, sessions, CSRF, reset, domain access and admi
     assert.equal(studentCookieName(), '__Host-innovix_student')
     if (previousSameSite === undefined) delete process.env.STUDENT_COOKIE_SAME_SITE; else process.env.STUDENT_COOKIE_SAME_SITE = previousSameSite
   } finally {
-    if (server) await new Promise((resolve) => server.close(resolve))
-    try { if (mongoose.connection.readyState === 1 && mongoose.connection.name === dbName) await mongoose.connection.dropDatabase() }
-    finally { await mongoose.disconnect() }
+    if (server) {
+      server.closeAllConnections?.()
+      await new Promise((resolve) => server.close(resolve))
+    }
+    try { if (ownedMongo && mongoose.connection.readyState === 1 && mongoose.connection.name === dbName && mongoose.connection.host === '127.0.0.1') await mongoose.connection.dropDatabase() }
+    finally { await mongoose.disconnect(); await mongo?.stop() }
   }
 })

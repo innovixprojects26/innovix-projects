@@ -251,8 +251,9 @@ export async function confirmOfflinePayment(req, res) {
   if (transactionReference.length > 160) return fail(res, 'Transaction reference is too long.', 400)
   if (method !== 'Cash' && !transactionReference) return fail(res, 'A transaction reference is required for UPI and bank transfers.', 400)
   if (typeof req.body?.paymentDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(req.body.paymentDate)) return fail(res, 'Enter a valid payment date.', 400)
-  const paymentDate = new Date(`${req.body.paymentDate}T12:00:00.000+05:30`)
-  if (Number.isNaN(paymentDate.getTime()) || paymentDate.toISOString().slice(0, 10) !== req.body.paymentDate || paymentDate.getTime() > Date.now()) return fail(res, 'Payment date must be valid and cannot be in the future.', 400)
+  const parsedDate = parsePaymentDateInIst(req.body.paymentDate)
+  if (parsedDate.error) return fail(res, parsedDate.error, 400)
+  const { paymentDate } = parsedDate
   if (req.body?.confirmReceived !== true) return fail(res, 'Confirm that the payment was actually received and verified.', 400)
   const idempotencyKey = typeof req.body?.idempotencyKey === 'string' ? req.body.idempotencyKey.trim() : ''
   if (!/^[a-f0-9-]{16,80}$/i.test(idempotencyKey)) return fail(res, 'A valid request id is required.', 400)
@@ -357,7 +358,35 @@ const amountInPaise = value => {
   const amount = Math.round(Number(input) * 100)
   return Number.isSafeInteger(amount) && amount > 0 && amount <= 100000000 ? amount : null
 }
-function validateCustomPaymentConfirmation(req) {
+const istCalendarDate = (value = Date.now()) => {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date(value))
+  const part = (type) => parts.find(item => item.type === type)?.value
+  return `${part('year')}-${part('month')}-${part('day')}`
+}
+
+export function parsePaymentDateInIst(paymentDateText, now = Date.now()) {
+  if (typeof paymentDateText !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(paymentDateText)) {
+    return { error: 'Enter a valid payment date.' }
+  }
+  const [year, month, day] = paymentDateText.split('-').map(Number)
+  const calendarCheck = new Date(Date.UTC(year, month - 1, day))
+  const validCalendar =
+    calendarCheck.getUTCFullYear() === year &&
+    calendarCheck.getUTCMonth() + 1 === month &&
+    calendarCheck.getUTCDate() === day
+  const paymentDate = new Date(`${paymentDateText}T12:00:00.000+05:30`)
+  if (!validCalendar || Number.isNaN(paymentDate.getTime()) || paymentDateText > istCalendarDate(now)) {
+    return { error: 'Payment date must be valid and cannot be in the future.' }
+  }
+  return { paymentDate }
+}
+
+export function validateCustomPaymentConfirmation(req, now = Date.now()) {
   const amountPaise = amountInPaise(req.body?.amountRupees)
   const method = req.body?.method
   const transactionReference = typeof req.body?.transactionReference === 'string' ? req.body.transactionReference.trim() : ''
@@ -365,10 +394,9 @@ function validateCustomPaymentConfirmation(req) {
   if (!amountPaise) return { error: 'Enter the actual amount received, between ₹0.01 and ₹1,000,000.' }
   if (!['UPI', 'Bank Transfer', 'Cash'].includes(method)) return { error: 'Choose UPI, bank transfer or cash.' }
   if (transactionReference.length > 160 || (method !== 'Cash' && !transactionReference)) return { error: 'A transaction reference is required for UPI and bank transfer.' }
-  if (typeof paymentDateText !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(paymentDateText)) return { error: 'Enter a valid payment date.' }
-  const paymentDate = new Date(`${paymentDateText}T12:00:00.000+05:30`)
-  if (Number.isNaN(paymentDate.getTime()) || paymentDate.toISOString().slice(0, 10) !== paymentDateText || paymentDate.getTime() > Date.now()) return { error: 'Payment date must be valid and cannot be in the future.' }
-  return { amountPaise, method, transactionReference, paymentDate }
+  const parsedDate = parsePaymentDateInIst(paymentDateText, now)
+  if (parsedDate.error) return { error: parsedDate.error }
+  return { amountPaise, method, transactionReference, paymentDate: parsedDate.paymentDate }
 }
 
 async function offlineAccessContext(req, res) {

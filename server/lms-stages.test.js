@@ -4,29 +4,52 @@ import { randomUUID, randomBytes } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import express from 'express'
-import mongoose from 'mongoose'
-import jwt from 'jsonwebtoken'
-import { env } from './config/env.js'
-import { studentDomains } from '../shared/student.js'
-import { Student, StudentSession } from './models/student.js'
-import { InternshipApplication } from './models/index.js'
-import { InternshipDomain, ensureDomains } from './models/management.js'
-import { ContentVideo } from './models/content-video.js'
-import { InternshipBatch, BatchEnrollment, InternshipTask, TaskSubmission, VideoProgress, Certificate, initializeLearningModels } from './models/learning.js'
-import { csrfFor, hashToken, studentCookieName } from './middleware/student-auth.js'
-import adminRoutes from './routes/admin.js'
 
-test('nine-domain LMS: prices, disabled gateway, secure recordings, strict stages, review, files and certificate preservation', async () => {
+if (process.env.MONGODB_URI || process.env.INNOVIX_REQUIRE_EXPLICIT_MONGO === 'true') {
+  throw new Error('Test requires a test-owned disposable MongoMemoryReplSet and refuses external MongoDB URIs')
+}
+for (const key of Object.keys(process.env)) {
+  if (/MONGODB|MONGOMS|RAZORPAY|PAYMENT|DOTENV/i.test(key)) delete process.env[key]
+}
+process.env.DOTENV_CONFIG_PATH = path.join(os.tmpdir(), `innovix-no-env-${randomUUID()}`)
+process.env.DOTENV_CONFIG_OVERRIDE = 'false'
+process.env.NODE_ENV = 'test'
+process.env.RUN_STARTUP_INITIALIZATION = 'false'
+process.env.MONGOMS_RUNTIME_DOWNLOAD = 'false'
+process.env.JWT_SECRET = 'isolated-test-jwt-secret-0123456789abcdef'
+process.env.CLIENT_URL = 'http://127.0.0.1:5174'
+
+const [{ default: express }, { default: mongoose }, { default: jwt }, { MongoMemoryReplSet }] = await Promise.all([
+  import('express'),
+  import('mongoose'),
+  import('jsonwebtoken'),
+  import('mongodb-memory-server'),
+])
+const { env } = await import('./config/env.js')
+const { studentDomains } = await import('../shared/student.js')
+const { Student, StudentSession } = await import('./models/student.js')
+const { InternshipApplication } = await import('./models/index.js')
+const { InternshipDomain, ensureDomains } = await import('./models/management.js')
+const { ContentVideo } = await import('./models/content-video.js')
+const { InternshipBatch, BatchEnrollment, InternshipTask, TaskSubmission, VideoProgress, Certificate, initializeLearningModels } = await import('./models/learning.js')
+const { csrfFor, hashToken, studentCookieName } = await import('./middleware/student-auth.js')
+const adminRoutes = (await import('./routes/admin.js')).default
+
+test('eight-domain LMS: prices, disabled gateway, secure recordings, strict stages, review, files and certificate preservation', async () => {
   const dbName = `lms_${randomUUID().replaceAll('-', '')}`
   const directory = await mkdtemp(path.join(os.tmpdir(), 'innovix-lms-'))
   process.env.LEARNING_STORAGE_DIR = directory
   process.env.CONTENT_VIDEO_STORAGE_DIR = directory
   const { learningStudentRoutes, learningAdminRoutes, certificatePublicRoutes } = await import('./routes/learning.js')
   const { contentVideoAdminRoutes, contentVideoPublicRoutes } = await import('./routes/content-videos.js')
-  let server
+  let server, mongo, ownedMongo = false
   try {
-    await mongoose.connect(env.mongoUri, { dbName, serverSelectionTimeoutMS: 10000 })
+    mongo = await MongoMemoryReplSet.create({ replSet: { count: 1, ip: '127.0.0.1' } })
+    const mongoUri = mongo.getUri()
+    assert.match(mongoUri, /^mongodb:\/\/127\.0\.0\.1:\d+\//)
+    ownedMongo = Boolean(mongo.servers?.length && mongoUri)
+    assert.equal(ownedMongo, true)
+    await mongoose.connect(mongoUri, { dbName, serverSelectionTimeoutMS: 10000 })
     await Promise.all([initializeLearningModels(), Student.init(), StudentSession.init(), ContentVideo.init()])
     await ensureDomains()
     const app = express(); app.use(express.json())
@@ -43,16 +66,16 @@ test('nine-domain LMS: prices, disabled gateway, secure recordings, strict stage
     }
     const day = n => new Date(Date.now() + n * 86400000).toISOString()
     const domains = (await call('/admin/internship-domains')).data
-    assert.equal(domains.length, 9)
+    assert.equal(domains.length, studentDomains.length)
     assert.ok(domains.every(item => item.price === 499))
-    assert.ok(domains.some(item => item.name === 'AI Tools'))
+    assert.ok(studentDomains.every(name => domains.some(item => item.name === name)))
     assert.equal((await call('/admin/configuration')).data.settings.internshipPaymentsEnabled, false)
     assert.equal((await call('/admin/learning/payments', 'GET', undefined, {})).status, 401, 'Payment records require admin authentication')
     assert.equal((await call(`/admin/internship-domains/${domains[0]._id}`, 'PATCH', { price: 799.99 })).status, 200)
     assert.equal((await call(`/admin/internship-domains/${domains[1]._id}`, 'PATCH', { price: -1 })).status, 400)
     await ensureDomains()
     assert.equal((await InternshipDomain.findById(domains[0]._id)).price, 799.99, 'Initialization preserves Admin edits')
-    assert.equal(await InternshipDomain.countDocuments({ price: 499 }), 8)
+    assert.equal(await InternshipDomain.countDocuments({ price: 499 }), studentDomains.length - 1)
     const videos = []
     const mp4 = Buffer.alloc(256); mp4.writeUInt32BE(24, 0); mp4.write('ftypisom', 4)
     for (const domain of studentDomains) {
@@ -73,14 +96,15 @@ test('nine-domain LMS: prices, disabled gateway, secure recordings, strict stage
     const learner = await Student.create({ fullName: 'LMS Learner', email: 'lms@example.test', phone: '+919876543210', college: 'Test', course: 'BSc', yearOfStudy: 'Final Year', internshipDomain: video.domain, passwordHash: 'test-only-not-a-login-hash' })
     const token = randomBytes(32).toString('hex')
     await StudentSession.create({ student: learner._id, tokenHash: hashToken(token), authVersion: 0, expiresAt: new Date(Date.now() + 3600000) })
+    await Student.updateOne({ _id: learner._id }, { $set: { activeSessionHash: hashToken(token) } })
     const headers = { Cookie: `${studentCookieName()}=${token}`, 'X-CSRF-Token': csrfFor(token) }
     const student = (url, method, body) => call('/student/learning' + url, method, body, headers)
     assert.equal((await student(`/videos/${video._id}/progress`, 'POST', { position: 0 })).status, 403, 'Unapproved students cannot earn playback credit')
     await InternshipApplication.create({ name: learner.fullName, email: learner.email, domain: video.domain, status: 'Approved' })
-    assert.equal((await student(`/videos/${video._id}/progress`, 'POST', { position: 0 })).status, 200, 'Direct Admin approval enables learning without a paid enrollment')
+    assert.equal((await student(`/videos/${video._id}/progress`, 'POST', { position: 0 })).status, 403, 'Admin approval alone must not unlock learning without verified payment')
     assert.equal((await student(`/videos/${secondVideo._id}/progress`, 'POST', { position: 0 })).status, 403, 'Later lessons stay locked until earlier lessons are complete')
     const sequence = await call('/videos', 'GET', undefined, headers)
-    assert.equal(sequence.data.find(item => item._id === String(secondVideo._id)).locked, true)
+    assert.equal(sequence.status, 403, 'Unpaid students cannot access the video sequence')
     const lockedMedia = await fetch(`${base}/videos/${secondVideo._id}/media/video`, { headers })
     assert.equal(lockedMedia.status, 403, 'Media API enforces lesson order')
     const batch = await InternshipBatch.create({ name: 'Python cohort', domain: video.domain, code: 'LMS-PY', startDate: day(-12), endDate: day(-1), mentor: 'Mentor', maxStudents: 10, status: 'Active', enabled: true })
@@ -98,16 +122,29 @@ test('nine-domain LMS: prices, disabled gateway, secure recordings, strict stage
       return { status: response.status, ...await response.json() }
     }
     const progress = async () => (await student('/progress')).data
-    assert.equal((await progress()).payment.status, 'Not Paid')
-    for (const status of ['Pending', 'Paid', 'Not Paid']) {
-      await BatchEnrollment.updateOne({ _id: enrollment._id }, { $set: { paymentStatus: status } })
-      assert.equal((await progress()).payment.status, status, 'Display the stored payment status without changing it')
-    }
+    assert.equal((await student('/progress')).status, 403, 'Unpaid students cannot access learning progress')
+    assert.equal((await student('/tasks')).status, 403, 'Unpaid students cannot access learning tasks')
+    // Synthetic verified TEST payment fixture inside isolated test DB only.
+    await BatchEnrollment.updateOne(
+      { _id: enrollment._id },
+      {
+        $set: {
+          paymentStatus: 'Paid',
+          paymentMode: 'test',
+          learningAccessStatus: 'UNLOCKED',
+          testPayment: {
+            status: 'Paid',
+            amount: 49900,
+            currency: 'INR',
+            orderId: 'order_isolatedlmsfixture',
+            paymentId: 'pay_isolatedlmsfixture',
+            verifiedAt: new Date(),
+          },
+        },
+      }
+    )
+    assert.equal((await progress()).payment.accessUnlocked, true, 'Verified TEST payment unlocks learning')
     assert.equal((await progress()).payment.gatewayEnabled, false)
-    await call('/admin/configuration/settings', 'PUT', { internshipPaymentsEnabled: true })
-    assert.equal((await progress()).payment.gatewayEnabled, false, 'Feature switch cannot activate Razorpay')
-    assert.equal((await progress()).payment.status, 'Not Paid')
-    await call('/admin/configuration/settings', 'PUT', { internshipPaymentsEnabled: false })
     for (const item of [task, project]) {
       assert.equal((await student(`/tasks/${item._id}/submit`, 'POST', { text: 'Bypass', completed: true })).status, 403)
       assert.equal((await upload(item._id)).status, 403)
@@ -164,13 +201,17 @@ test('nine-domain LMS: prices, disabled gateway, secure recordings, strict stage
     assert.equal(await BatchEnrollment.countDocuments(), 1)
     assert.equal(await TaskSubmission.countDocuments(), 2)
     assert.equal((await TaskSubmission.findOne({ task: project._id })).revisions.length, 2)
-    assert.equal(await VideoProgress.countDocuments(), 1)
+    assert.equal(await VideoProgress.countDocuments(), 2)
     assert.equal(await Certificate.countDocuments(), 1, 'Revocation retains historical certificates')
-    assert.equal((await BatchEnrollment.findById(enrollment._id)).paymentStatus, 'Not Paid')
+    assert.equal((await BatchEnrollment.findById(enrollment._id)).paymentStatus, 'Paid')
   } finally {
-    if (server) await new Promise(resolve => server.close(resolve))
-    if (mongoose.connection.name === dbName) await mongoose.connection.dropDatabase()
+    if (server) {
+      server.closeAllConnections?.()
+      await new Promise(resolve => server.close(resolve))
+    }
+    if (ownedMongo && mongoose.connection.readyState === 1 && mongoose.connection.name === dbName && mongoose.connection.host === '127.0.0.1') await mongoose.connection.dropDatabase()
     await mongoose.disconnect()
+    await mongo?.stop()
     assert.ok(path.resolve(directory).startsWith(path.join(path.resolve(os.tmpdir()), 'innovix-lms-')))
     await rm(directory, { recursive: true, force: true })
     delete process.env.LEARNING_STORAGE_DIR; delete process.env.CONTENT_VIDEO_STORAGE_DIR

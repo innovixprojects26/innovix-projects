@@ -1,62 +1,61 @@
 import { test } from 'node:test'
-
 import assert from 'node:assert/strict'
-
 import { createHmac, randomUUID } from 'node:crypto'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
-import express from 'express'
+const suppliedUri = process.env.INNOVIX_TEST_MONGO_URI || process.env.MONGODB_URI || ''
+if (suppliedUri || process.env.INNOVIX_REQUIRE_EXPLICIT_MONGO === 'true') {
+  throw new Error('Refusing non-isolated or production MongoDB URI')
+}
+for (const key of Object.keys(process.env)) {
+  if (/MONGODB|DOTENV/i.test(key)) delete process.env[key]
+}
+process.env.DOTENV_CONFIG_PATH = join(tmpdir(), `innovix-no-env-${randomUUID()}`)
+process.env.DOTENV_CONFIG_OVERRIDE = 'false'
+process.env.NODE_ENV = 'test'
+process.env.RUN_STARTUP_INITIALIZATION = 'false'
+process.env.MONGOMS_RUNTIME_DOWNLOAD = 'false'
+process.env.JWT_SECRET ||= 'isolated-test-jwt-secret-0123456789abcdef'
+process.env.CLIENT_URL ||= 'http://127.0.0.1:5174'
 
-import mongoose from 'mongoose'
-
-import { env } from './config/env.js'
-
-import { createStudentRouter } from './routes/student.js'
-
-import { learningStudentRoutes } from './routes/learning.js'
-
-import { contentVideoPublicRoutes } from './routes/content-videos.js'
-
-import { Student } from './models/student.js'
-
-import { InternshipApplication } from './models/index.js'
-
-import { InternshipDomain, ensureDomains } from './models/management.js'
-
-import { ContentVideo } from './models/content-video.js'
-
-import { BatchEnrollment, InternshipBatch, InternshipTask, initializeLearningModels } from './models/learning.js'
-
-import { learningError, studentHasDomainAccess } from './services/learning-access.js'
-
-import { publicConfiguration } from './controllers/management.js'
-
-
+const [{ default: express }, { default: mongoose }, { MongoMemoryReplSet }] = await Promise.all([
+  import('express'),
+  import('mongoose'),
+  import('mongodb-memory-server'),
+])
+const { env } = await import('./config/env.js')
+const { createStudentRouter } = await import('./routes/student.js')
+const { learningStudentRoutes } = await import('./routes/learning.js')
+const { contentVideoPublicRoutes } = await import('./routes/content-videos.js')
+const { Student } = await import('./models/student.js')
+const { InternshipApplication } = await import('./models/index.js')
+const { InternshipDomain, ensureDomains } = await import('./models/management.js')
+const { ContentVideo } = await import('./models/content-video.js')
+const { BatchEnrollment, InternshipBatch, InternshipTask, initializeLearningModels } = await import('./models/learning.js')
+const { learningError, studentHasDomainAccess } = await import('./services/learning-access.js')
+const { publicConfiguration } = await import('./controllers/management.js')
 
 test('authenticated TEST payment unlocks only eligible learning without application approval', async () => {
-
   const dbName = `ipa_${randomUUID().replaceAll('-', '')}`
-
   const realFetch = globalThis.fetch
-
-  let server, captured = false, refunded = 0, creates = 0
-
+  let server, mongo, ownedMongo = false, captured = false, refunded = 0, creates = 0
   process.env.RAZORPAY_KEY_ID = 'rzp_test_fixture'
-
   process.env.RAZORPAY_KEY_SECRET = 'synthetic-access-secret'
-
   globalThis.fetch = async (url, options) => {
-
     if (!String(url).startsWith('https://api.razorpay.com/')) return realFetch(url, options)
-
     if (String(url).endsWith('/orders')) { creates++; return Response.json({ id: 'order_access', amount: 49900, currency: 'INR' }) }
-
     return Response.json({ id: 'pay_access', order_id: 'order_access', amount: 49900, currency: 'INR', status: captured ? 'captured' : 'failed', captured, amount_refunded: refunded })
-
   }
-
   try {
-
-    await mongoose.connect('mongodb://127.0.0.1:27017', { dbName })
+    // Always own the database lifecycle; never reuse even a caller-supplied local database.
+    mongo = await MongoMemoryReplSet.create({ replSet: { count: 1, ip: '127.0.0.1' } })
+    const targetUri = mongo.getUri()
+    assert.match(targetUri, /^mongodb:\/\/127\.0\.0\.1:\d+\//, 'Disposable localhost MongoDB URI is required')
+    ownedMongo = Boolean(mongo.servers?.length && targetUri)
+    assert.equal(ownedMongo, true)
+    await mongoose.connect(targetUri, { dbName })
+    assert.ok((await mongoose.connection.db.admin().command({ hello: 1 })).setName, 'Transactions require a replica set')
 
     await initializeLearningModels(); await ensureDomains()
 
@@ -188,6 +187,8 @@ test('authenticated TEST payment unlocks only eligible learning without applicat
 
       await InternshipBatch.updateOne({ _id: batch._id }, { $set: { domain, enabled: true } })
 
+      await BatchEnrollment.updateOne({ _id: enrollment._id }, { $set: { domain } })
+
       const current = await Student.findById(student._id)
 
       assert.equal(await studentHasDomainAccess(current), domain !== 'AI Tools', domain)
@@ -215,15 +216,14 @@ test('authenticated TEST payment unlocks only eligible learning without applicat
     assert.equal((await request('/student/learning/payments/test/order', {})).status, 503)
 
   } finally {
-
     globalThis.fetch = realFetch
-
-    if (server) await new Promise(resolve => server.close(resolve))
-
-    if (mongoose.connection.name === dbName && dbName.startsWith('ipa_')) await mongoose.connection.dropDatabase()
-
+    if (server) {
+      server.closeAllConnections?.()
+      await new Promise(resolve => server.close(resolve))
+    }
+    if (ownedMongo && mongoose.connection.readyState === 1 && mongoose.connection.name === dbName && mongoose.connection.host === '127.0.0.1' && dbName.startsWith('ipa_')) await mongoose.connection.dropDatabase()
     await mongoose.disconnect()
-
+    await mongo?.stop()
   }
 
 })

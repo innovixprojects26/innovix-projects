@@ -34,6 +34,7 @@ const { InternshipDomain, ensureDomains } = await import('./models/management.js
 const { BatchEnrollment, InternshipBatch, initializeLearningModels } = await import('./models/learning.js')
 const { ContentVideo } = await import('./models/content-video.js')
 const { csrfFor, hashToken, studentCookieName } = await import('./middleware/student-auth.js')
+const { validateCustomPaymentConfirmation } = await import('./controllers/management.js')
 const adminRoutes = (await import('./routes/admin.js')).default
 const studentRoutes = (await import('./routes/student.js')).default
 const { learningStudentRoutes } = await import('./routes/learning.js')
@@ -108,7 +109,8 @@ test('admin grants are domain-scoped, receipt-free, and preserve independent Raz
     const agreement = await adminCall(`/students/${learner.student._id}/custom-payments`, 'POST', { domain: 'Python Developer', agreedAmountRupees: '333.00', internalNote: 'test only', idempotencyKey: randomUUID() })
     assert.equal(agreement.status, 201)
     assert.equal((await studentCall(learner, '/progress?domain=Python%20Developer')).status, 403)
-    const confirmation = { amountRupees: '333.00', method: 'Bank Transfer', transactionReference: 'SYNTHETIC-CUSTOM-REF', paymentDate: new Date().toISOString().slice(0, 10), confirmReceived: true }
+    const istToday = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date())
+    const confirmation = { amountRupees: '333.00', method: 'Bank Transfer', transactionReference: 'SYNTHETIC-CUSTOM-REF', paymentDate: istToday, confirmReceived: true }
     assert.equal((await adminCall(`/students/${learner.student._id}/custom-payments/${agreement.data.payment._id}/confirm`, 'POST', { ...confirmation, amountRupees: '332.99' })).status, 409)
     const custom = await adminCall(`/students/${learner.student._id}/custom-payments/${agreement.data.payment._id}/confirm`, 'POST', confirmation)
     assert.equal(custom.status, 200)
@@ -121,7 +123,7 @@ test('admin grants are domain-scoped, receipt-free, and preserve independent Raz
 
     const { enrollment: offlineEnrollment } = await (await import('./services/monthly-enrollment.js')).ensureMonthlyEnrollment(learner.student, 'Data Analytics')
     await BatchEnrollment.updateOne({ _id: offlineEnrollment._id }, { $set: { livePayment: { status: 'Pending', amount: 499, currency: 'INR', orderId: 'order_synthetic_pending' } } })
-    const paymentBody = { domain: 'Data Analytics', amountRupees: '275.50', method: 'UPI', transactionReference: 'SYNTHETIC-OFFLINE-REF', paymentDate: new Date().toISOString().slice(0, 10), confirmReceived: true, idempotencyKey: randomUUID() }
+    const paymentBody = { domain: 'Data Analytics', amountRupees: '275.50', method: 'UPI', transactionReference: 'SYNTHETIC-OFFLINE-REF', paymentDate: istToday, confirmReceived: true, idempotencyKey: randomUUID() }
     const offline = await adminCall(`/students/${learner.student._id}/offline-payments`, 'POST', paymentBody)
     assert.equal(offline.status, 201)
     assert.equal(offline.data.payment.receiptNumber, undefined)
@@ -132,10 +134,65 @@ test('admin grants are domain-scoped, receipt-free, and preserve independent Raz
     assert.equal((await studentCall(learner, '/progress?domain=Data%20Analytics')).status, 403)
     assert.equal((await studentCall(learner, '/progress?domain=Content%20Creation')).status, 200, 'Revocation preserves the independent verified entitlement')
   } finally {
-    if (server) await new Promise(resolve => server.close(resolve))
+    if (server) {
+      server.closeAllConnections?.()
+      await new Promise(resolve => server.close(resolve))
+    }
     if (mongoose.connection.name === dbName) await mongoose.connection.dropDatabase()
     await mongoose.disconnect()
     await mongo.stop()
     await rm(directory, { recursive: true, force: true })
   }
+})
+
+test('validateCustomPaymentConfirmation validates Asia/Kolkata calendar dates across morning, noon, evening, midnight boundaries, and invalid dates', () => {
+  const check = (paymentDate, clockIso, extra = {}) =>
+    validateCustomPaymentConfirmation({
+      body: {
+        amountRupees: '333.00',
+        method: 'UPI',
+        transactionReference: 'SYNTHETIC-CLOCK-REF',
+        paymentDate,
+        ...extra,
+      },
+    }, Date.parse(clockIso))
+
+  // Morning, pre-noon, exact noon, evening, and late-night IST clocks all accept same-day IST paymentDate
+  for (const clockIso of [
+    '2026-12-02T00:00:00.000+05:30',
+    '2026-12-02T07:50:00.000+05:30',
+    '2026-12-02T11:59:59.999+05:30',
+    '2026-12-02T12:00:00.000+05:30',
+    '2026-12-02T18:30:00.000+05:30',
+    '2026-12-02T23:59:59.999+05:30',
+  ]) {
+    const sameDay = check('2026-12-02', clockIso)
+    assert.equal(sameDay.error, undefined, clockIso)
+    assert.equal(sameDay.amountPaise, 33300)
+    assert.ok(sameDay.paymentDate instanceof Date)
+
+    const pastDay = check('2026-12-01', clockIso)
+    assert.equal(pastDay.error, undefined)
+
+    const futureDay = check('2026-12-03', clockIso)
+    assert.equal(futureDay.error, 'Payment date must be valid and cannot be in the future.')
+  }
+
+  // UTC midnight vs IST midnight boundary: 18:29:59Z is 23:59:59 IST (Dec 1), 18:30:00Z is 00:00:00 IST (Dec 2)
+  assert.equal(check('2026-12-01', '2026-12-01T18:29:59.999Z').error, undefined)
+  assert.equal(check('2026-12-02', '2026-12-01T18:29:59.999Z').error, 'Payment date must be valid and cannot be in the future.')
+  assert.equal(check('2026-12-02', '2026-12-01T18:30:00.000Z').error, undefined)
+
+  // Valid leap day vs impossible/malformed calendar dates
+  assert.equal(check('2024-02-29', '2026-12-02T07:50:00.000+05:30').error, undefined)
+  for (const impossible of ['2025-02-29', '2026-02-30', '2026-04-31', '2026-13-01', '2026-00-10']) {
+    assert.equal(check(impossible, '2026-12-02T07:50:00.000+05:30').error, 'Payment date must be valid and cannot be in the future.', impossible)
+  }
+  for (const malformed of ['', null, undefined, '2026/12/02', '2026-12-2', 'not-a-date']) {
+    assert.equal(check(malformed, '2026-12-02T07:50:00.000+05:30').error, 'Enter a valid payment date.')
+  }
+
+  // Existing amount & reference validation preserved
+  assert.ok(check('2026-12-02', '2026-12-02T07:50:00.000+05:30', { amountRupees: '0' }).error)
+  assert.ok(check('2026-12-02', '2026-12-02T07:50:00.000+05:30', { transactionReference: '' }).error)
 })

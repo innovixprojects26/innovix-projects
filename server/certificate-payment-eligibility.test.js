@@ -12,6 +12,8 @@ const stub = (values) => new vm.SyntheticModule(Object.keys(values), function ()
 const forbidden = () => { throw new Error('Unexpected database operation') }
 const models = Object.fromEntries(['BatchEnrollment', 'InternshipBatch', 'InternshipTask', 'TaskSubmission', 'VideoProgress', 'LearningActivity', 'Certificate'].map(name => [name, new Proxy({}, { get: () => forbidden })]))
 const modules = {
+  '../models/content-video.js': stub({ ContentVideo: new Proxy({}, { get: () => forbidden }) }),
+  './enrollment-selection.js': stub({ matchesEnrollmentDomain: forbidden }),
   '../models/learning.js': stub(models),
   '../models/management.js': stub({ getDomain: forbidden, getConfig: forbidden }),
   '../../shared/internship-domain.js': stub({ sameInternshipDomain: forbidden }),

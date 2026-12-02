@@ -1,24 +1,49 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID, randomBytes } from 'node:crypto'
-import express from 'express'
-import mongoose from 'mongoose'
-import bcrypt from 'bcryptjs'
-import { env } from './config/env.js'
-import adminRoutes from './routes/admin.js'
-import { discoverAdminRoutes, discoverStudentRoutes } from './routes/discover.js'
-import { Admin } from './models/index.js'
-import { Student, StudentSession } from './models/student.js'
-import { WebsiteConfig } from './models/management.js'
-import { DiscoverCategory, DiscoverItem, DiscoverSource, DiscoverRead, ensureDiscoverCategories } from './models/discover.js'
-import { hashToken, studentCookieName, csrfFor } from './middleware/student-auth.js'
-import { ingestSource, refreshDiscoverSources } from './services/discover-ingest.js'
+import os from 'node:os'
+import path from 'node:path'
+
+if (process.env.MONGODB_URI || process.env.INNOVIX_REQUIRE_EXPLICIT_MONGO === 'true') {
+  throw new Error('Test requires a test-owned disposable MongoMemoryReplSet and refuses external MongoDB URIs')
+}
+for (const key of Object.keys(process.env)) {
+  if (/MONGODB|MONGOMS|RAZORPAY|PAYMENT|DOTENV/i.test(key)) delete process.env[key]
+}
+process.env.DOTENV_CONFIG_PATH = path.join(os.tmpdir(), `innovix-no-env-${randomUUID()}`)
+process.env.DOTENV_CONFIG_OVERRIDE = 'false'
+process.env.NODE_ENV = 'test'
+process.env.RUN_STARTUP_INITIALIZATION = 'false'
+process.env.MONGOMS_RUNTIME_DOWNLOAD = 'false'
+process.env.JWT_SECRET = 'isolated-test-jwt-secret-0123456789abcdef'
+process.env.CLIENT_URL = 'http://127.0.0.1:5174'
+
+const [{ default: express }, { default: mongoose }, { default: bcrypt }, { MongoMemoryReplSet }] = await Promise.all([
+  import('express'),
+  import('mongoose'),
+  import('bcryptjs'),
+  import('mongodb-memory-server'),
+])
+const { env } = await import('./config/env.js')
+const adminRoutes = (await import('./routes/admin.js')).default
+const { discoverAdminRoutes, discoverStudentRoutes } = await import('./routes/discover.js')
+const { Admin } = await import('./models/index.js')
+const { Student, StudentSession } = await import('./models/student.js')
+const { WebsiteConfig } = await import('./models/management.js')
+const { DiscoverCategory, DiscoverItem, DiscoverSource, DiscoverRead, ensureDiscoverCategories } = await import('./models/discover.js')
+const { hashToken, studentCookieName, csrfFor } = await import('./middleware/student-auth.js')
+const { ingestSource, refreshDiscoverSources } = await import('./services/discover-ingest.js')
 
 test('Discover management, domain personalization, private read states, approvals, ingestion and switches', async () => {
   const dbName = `dsc_${randomUUID().replaceAll('-', '')}`
-  let server
+  let server, mongo, ownedMongo = false
   try {
-    await mongoose.connect(env.mongoUri, { dbName, serverSelectionTimeoutMS: 15000 })
+    mongo = await MongoMemoryReplSet.create({ replSet: { count: 1, ip: '127.0.0.1' } })
+    const mongoUri = mongo.getUri()
+    assert.match(mongoUri, /^mongodb:\/\/127\.0\.0\.1:\d+\//)
+    ownedMongo = Boolean(mongo.servers?.length && mongoUri)
+    assert.equal(ownedMongo, true)
+    await mongoose.connect(mongoUri, { dbName, serverSelectionTimeoutMS: 10000 })
     await Promise.all([Admin.init(), Student.init(), StudentSession.init(), DiscoverItem.init(), DiscoverSource.init(), DiscoverRead.init()])
     await ensureDiscoverCategories()
     const password = 'Learn@Code9'
@@ -52,6 +77,7 @@ test('Discover management, domain personalization, private read states, approval
       const student = await Student.create({ fullName: `Learner ${i}`, email: `student-${i}@example.test`, phone: '+919876543210', college: 'College', course: 'Course', yearOfStudy: '1st Year', internshipDomain: domain, passwordHash: 'test-only', authVersion: 0 })
       const sessionToken = randomBytes(32).toString('hex')
       await StudentSession.create({ student: student._id, tokenHash: hashToken(sessionToken), authVersion: 0, expiresAt: new Date(Date.now() + 3600000) })
+      await Student.updateOne({ _id: student._id }, { $set: { activeSessionHash: hashToken(sessionToken) } })
       identities.push({ student, headers: { Cookie: `${studentCookieName()}=${sessionToken}`, 'X-CSRF-Token': csrfFor(sessionToken) } })
     }
     const categories = (await call('/admin/discover/categories')).data
@@ -178,7 +204,10 @@ test('Discover management, domain personalization, private read states, approval
     assert.equal(await DiscoverRead.countDocuments({ item: general.data._id }), 0)
     assert.ok((await WebsiteConfig.findById('website')).discoverCategoriesInitialized)
   } finally {
-    if (server) await new Promise(resolve => server.close(resolve))
-    try { if (mongoose.connection.name === dbName) await mongoose.connection.dropDatabase() } finally { await mongoose.disconnect() }
+    if (server) {
+      server.closeAllConnections?.()
+      await new Promise(resolve => server.close(resolve))
+    }
+    try { if (ownedMongo && mongoose.connection.readyState === 1 && mongoose.connection.name === dbName && mongoose.connection.host === '127.0.0.1') await mongoose.connection.dropDatabase() } finally { await mongoose.disconnect(); await mongo?.stop() }
   }
 })

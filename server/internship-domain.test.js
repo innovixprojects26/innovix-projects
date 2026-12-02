@@ -1,20 +1,40 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID, randomBytes } from 'node:crypto'
-import express from 'express'
-import mongoose from 'mongoose'
-import jwt from 'jsonwebtoken'
-import { env } from './config/env.js'
-import { Admin, InternshipApplication } from './models/index.js'
-import { Student, StudentSession } from './models/student.js'
-import { InternshipBatch, BatchEnrollment, initializeLearningModels } from './models/learning.js'
-import { InternshipDomain, getDomain } from './models/management.js'
-import { hashToken, studentCookieName } from './middleware/student-auth.js'
-import adminRoutes from './routes/admin.js'
-import studentRoutes from './routes/student.js'
-import { learningAdminRoutes } from './routes/learning.js'
-import { studentDomains } from '../shared/student.js'
-import { normalizeInternshipDomain, sameInternshipDomain, isEligibleBatch } from '../shared/internship-domain.js'
+import os from 'node:os'
+import path from 'node:path'
+
+if (process.env.MONGODB_URI || process.env.INNOVIX_REQUIRE_EXPLICIT_MONGO === 'true') {
+  throw new Error('Test requires a test-owned disposable MongoMemoryReplSet and refuses external MongoDB URIs')
+}
+for (const key of Object.keys(process.env)) {
+  if (/MONGODB|MONGOMS|RAZORPAY|PAYMENT|DOTENV/i.test(key)) delete process.env[key]
+}
+process.env.DOTENV_CONFIG_PATH = path.join(os.tmpdir(), `innovix-no-env-${randomUUID()}`)
+process.env.DOTENV_CONFIG_OVERRIDE = 'false'
+process.env.NODE_ENV = 'test'
+process.env.RUN_STARTUP_INITIALIZATION = 'false'
+process.env.MONGOMS_RUNTIME_DOWNLOAD = 'false'
+process.env.JWT_SECRET = 'isolated-test-jwt-secret-0123456789abcdef'
+process.env.CLIENT_URL = 'http://127.0.0.1:5174'
+
+const [{ default: express }, { default: mongoose }, { default: jwt }, { MongoMemoryReplSet }] = await Promise.all([
+  import('express'),
+  import('mongoose'),
+  import('jsonwebtoken'),
+  import('mongodb-memory-server'),
+])
+const { env } = await import('./config/env.js')
+const { Admin, InternshipApplication } = await import('./models/index.js')
+const { Student, StudentSession } = await import('./models/student.js')
+const { InternshipBatch, BatchEnrollment, initializeLearningModels } = await import('./models/learning.js')
+const { InternshipDomain, getDomain } = await import('./models/management.js')
+const { hashToken, studentCookieName } = await import('./middleware/student-auth.js')
+const adminRoutes = (await import('./routes/admin.js')).default
+const studentRoutes = (await import('./routes/student.js')).default
+const { learningAdminRoutes } = await import('./routes/learning.js')
+const { studentDomains } = await import('../shared/student.js')
+const { normalizeInternshipDomain, sameInternshipDomain, isEligibleBatch } = await import('../shared/internship-domain.js')
 
 test('known domain names, slugs and aliases share eligibility without cross-domain access', () => {
   for (const domain of studentDomains) {
@@ -32,11 +52,16 @@ test('known domain names, slugs and aliases share eligibility without cross-doma
   for (const change of [{ domain: 'Content Creation' }, { enabled: false }, { status: 'Draft' }, { status: 'Cancelled' }, { status: 'Completed' }, { enrollmentCount: 2 }]) assert.equal(isEligibleBatch(application, { ...batch, ...change }), false)
 })
 
-test('authenticated domain URL, eligible batch API and transactional approval for every internship', async () => {
+test('authenticated domain URL, eligible batches and approval remain separate from verified payment access', async () => {
   const dbName = `dom_${randomUUID().replaceAll('-', '')}`
-  let server
+  let server, mongo, ownedMongo = false
   try {
-    await mongoose.connect(env.mongoUri, { dbName, serverSelectionTimeoutMS: 15000 })
+    mongo = await MongoMemoryReplSet.create({ replSet: { count: 1, ip: '127.0.0.1' } })
+    const mongoUri = mongo.getUri()
+    assert.match(mongoUri, /^mongodb:\/\/127\.0\.0\.1:\d+\//)
+    ownedMongo = Boolean(mongo.servers?.length && mongoUri)
+    assert.equal(ownedMongo, true)
+    await mongoose.connect(mongoUri, { dbName, serverSelectionTimeoutMS: 10000 })
     await Promise.all([Admin.init(), Student.init(), StudentSession.init(), InternshipDomain.init(), initializeLearningModels()])
     const admin = await Admin.create({ email: 'domain-admin@example.test', passwordHash: 'unused-test-hash' })
     const token = jwt.sign({ id: admin._id.toString() }, env.jwtSecret, { expiresIn: '5m' })
@@ -60,6 +85,7 @@ test('authenticated domain URL, eligible batch API and transactional approval fo
       const student = await Student.create({ fullName: 'Test Learner', email: `domain-${index}@example.test`, phone: '+919876543210', college: 'Example College', course: 'BSc', yearOfStudy: 'Final Year', internshipDomain: domain, passwordHash: 'unused-test-hash' })
       const sessionToken = randomBytes(32).toString('hex')
       await StudentSession.create({ student: student._id, tokenHash: hashToken(sessionToken), authVersion: 0, expiresAt: new Date(Date.now() + 600000) })
+      await Student.updateOne({ _id: student._id }, { $set: { activeSessionHash: hashToken(sessionToken) } })
       const cookie = `${studentCookieName()}=${sessionToken}`
       const dashboard = async () => (await request('/student/dashboard', 'GET', undefined, cookie)).data
       assert.equal((await dashboard()).liveClassUrl, null)
@@ -71,13 +97,15 @@ test('authenticated domain URL, eligible batch API and transactional approval fo
       const eligible = listed.data.filter(item => isEligibleBatch(application, item))
       assert.ok(eligible.some(item => item._id === String(batch._id)))
       assert.ok(!eligible.some(item => item._id === String(unrelated._id)))
-      const approve = batchId => request(`/admin/internships/${application._id}/decision`, 'PATCH', { decision: 'Approved', batchId: String(batchId) })
-      assert.equal((await approve(unrelated._id)).status, 409)
-      assert.equal((await approve(batch._id)).status, 200)
-      assert.equal((await approve(batch._id)).status, 200)
-      assert.equal(await BatchEnrollment.countDocuments({ student: student._id }), 1)
-      assert.equal((await InternshipBatch.findById(batch._id)).enrollmentCount, 1)
+      const approve = () => request(`/admin/internships/${application._id}/decision`, 'PATCH', { decision: 'Approved' })
+      assert.equal((await approve()).status, 200)
+      assert.equal((await approve()).status, 200)
+      assert.equal(await BatchEnrollment.countDocuments({ student: student._id }), 0)
+      assert.equal((await InternshipBatch.findById(batch._id)).enrollmentCount, 0)
       assert.equal((await InternshipApplication.findById(application._id)).status, 'Approved')
+      assert.equal((await dashboard()).liveClassUrl, null, 'Application approval alone never unlocks classes')
+      // Synthetic capture record; provider verification has its own integration suite.
+      await BatchEnrollment.create({ student: student._id, batch: batch._id, domain, paymentStatus: 'PAID', paymentMode: 'live', livePayment: { status: 'Paid', orderId: `order_domain${index}`, paymentId: `pay_domain${index}`, amount: 49900, currency: 'INR', verifiedAt: new Date() } })
       assert.equal((await dashboard()).liveClassUrl, track.meetingUrl)
       const setTrack = async body => assert.equal((await request(`/admin/internship-domains/${track._id}`, 'PATCH', body)).status, 200)
       await setTrack({ liveClassEnabled: false })
@@ -99,7 +127,10 @@ test('authenticated domain URL, eligible batch API and transactional approval fo
       assert.equal((await request(`/admin/internships/${rejected._id}/decision`, 'PATCH', { decision: 'Approved', batchId: String(batch._id) })).status, 409)
     }
   } finally {
-    if (server) await new Promise(resolve => server.close(resolve))
-    try { if (mongoose.connection.name === dbName) await mongoose.connection.dropDatabase() } finally { await mongoose.disconnect() }
+    if (server) {
+      server.closeAllConnections?.()
+      await new Promise(resolve => server.close(resolve))
+    }
+    try { if (ownedMongo && mongoose.connection.readyState === 1 && mongoose.connection.name === dbName && mongoose.connection.host === '127.0.0.1') await mongoose.connection.dropDatabase() } finally { await mongoose.disconnect(); await mongo?.stop() }
   }
 })

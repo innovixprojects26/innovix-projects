@@ -1,25 +1,51 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import express from 'express'
-import mongoose from 'mongoose'
-import bcrypt from 'bcryptjs'
-import { env } from './config/env.js'
-import adminRoutes from './routes/admin.js'
-import publicRoutes from './routes/public.js'
-import studentRoutes from './routes/student.js'
-import { contentVideoPublicRoutes } from './routes/content-videos.js'
-import { Admin, Project, ContactMessage, Enquiry, InternshipApplication, CustomProject } from './models/index.js'
-import { Student, StudentSession } from './models/student.js'
-import { WebsiteConfig, InternshipDomain, AdminActivity, ensureDomains } from './models/management.js'
-import { InternshipBatch, BatchEnrollment, initializeLearningModels } from './models/learning.js'
-import { liveClasses } from '../src/data.js'
+import os from 'node:os'
+import path from 'node:path'
+
+if (process.env.MONGODB_URI || process.env.INNOVIX_REQUIRE_EXPLICIT_MONGO === 'true') {
+  throw new Error('Test requires a test-owned disposable MongoMemoryReplSet and refuses external MongoDB URIs')
+}
+for (const key of Object.keys(process.env)) {
+  if (/MONGODB|MONGOMS|RAZORPAY|PAYMENT|DOTENV/i.test(key)) delete process.env[key]
+}
+process.env.DOTENV_CONFIG_PATH = path.join(os.tmpdir(), `innovix-no-env-${randomUUID()}`)
+process.env.DOTENV_CONFIG_OVERRIDE = 'false'
+process.env.NODE_ENV = 'test'
+process.env.RUN_STARTUP_INITIALIZATION = 'false'
+process.env.MONGOMS_RUNTIME_DOWNLOAD = 'false'
+process.env.JWT_SECRET = 'isolated-test-jwt-secret-0123456789abcdef'
+process.env.CLIENT_URL = 'http://127.0.0.1:5174'
+
+const [{ default: express }, { default: mongoose }, { default: bcrypt }, { MongoMemoryReplSet }] = await Promise.all([
+  import('express'),
+  import('mongoose'),
+  import('bcryptjs'),
+  import('mongodb-memory-server'),
+])
+const { env } = await import('./config/env.js')
+const adminRoutes = (await import('./routes/admin.js')).default
+const { learningAdminRoutes } = await import('./routes/learning.js')
+const publicRoutes = (await import('./routes/public.js')).default
+const studentRoutes = (await import('./routes/student.js')).default
+const { contentVideoPublicRoutes } = await import('./routes/content-videos.js')
+const { Admin, Project, ContactMessage, Enquiry, InternshipApplication, CustomProject } = await import('./models/index.js')
+const { Student, StudentSession } = await import('./models/student.js')
+const { WebsiteConfig, InternshipDomain, AdminActivity, ensureDomains } = await import('./models/management.js')
+const { InternshipBatch, BatchEnrollment, initializeLearningModels } = await import('./models/learning.js')
+const { liveClasses } = await import('../src/data.js')
 
 test('central admin management preserves data and enforces public availability and suspension', async () => {
   const dbName = `mgt_${randomUUID().replaceAll('-', '')}`
-  let server
+  let server, mongo, ownedMongo = false
   try {
-    await mongoose.connect(env.mongoUri, { dbName, serverSelectionTimeoutMS: 15000 })
+    mongo = await MongoMemoryReplSet.create({ replSet: { count: 1, ip: '127.0.0.1' } })
+    const mongoUri = mongo.getUri()
+    assert.match(mongoUri, /^mongodb:\/\/127\.0\.0\.1:\d+\//)
+    ownedMongo = Boolean(mongo.servers?.length && mongoUri)
+    assert.equal(ownedMongo, true)
+    await mongoose.connect(mongoUri, { dbName, serverSelectionTimeoutMS: 10000 })
     await Promise.all([Admin.init(), Student.init(), StudentSession.init(), Project.init(), initializeLearningModels()])
     const untouchedDomain = await InternshipDomain.create({ name: 'Data Analytics', active: false, applicationsOpen: false, liveClassEnabled: false, recordedClassesEnabled: true, meetingUrl: 'https://example.test/unchanged' })
     const contentLiveSettings = { name: 'Content Creation', liveClassEnabled: true, classActive: true, recordedClassesEnabled: true, classTitle: 'Existing Content session', meetingUrl: liveClasses.find(item => item.name === 'Content Creation').meetLink, date: '2026-10-04', startTime: '10:30', description: 'Preserve the configured session.' }
@@ -28,6 +54,7 @@ test('central admin management preserves data and enforces public availability a
     await Admin.create({ email: 'admin@example.test', passwordHash: await bcrypt.hash(password, 4) })
     const app = express()
     app.use(express.json())
+    app.use('/api/admin/learning', learningAdminRoutes)
     app.use('/api/admin', adminRoutes)
     app.use('/api/student', studentRoutes)
     app.use('/api/content-creation/videos', contentVideoPublicRoutes)
@@ -39,7 +66,10 @@ test('central admin management preserves data and enforces public availability a
     let token
     const request = async (path, method = 'GET', body, extra = {}) => {
       const response = await fetch(base + path, { method, headers: { 'Content-Type': 'application/json', Origin: new URL(env.clientUrl).origin, ...(token && path.startsWith('/admin') ? { Authorization: `Bearer ${token}` } : {}), ...extra }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) })
-      return { status: response.status, cookie: response.headers.get('set-cookie'), ...await response.json() }
+      const cookies = response.headers.getSetCookie()
+      const sessionCookie = cookies.find(value => value.startsWith('innovix_student=')) || response.headers.get('set-cookie')
+      const deviceCookie = cookies.find(value => value.startsWith('innovix_device='))?.split(';')[0] || ''
+      return { status: response.status, cookie: sessionCookie, deviceCookie, ...await response.json() }
     }
     for (const path of ['/admin/configuration', '/admin/students', '/admin/internship-domains', '/admin/internships', '/admin/internships/000000000000000000000001/decision', '/admin/announcements', '/admin/activity']) assert.equal((await request(path)).status, 401)
     assert.equal((await request('/admin/login', 'POST', { email: 'admin@example.test', password: 'wrong' })).status, 401)
@@ -54,9 +84,10 @@ test('central admin management preserves data and enforces public availability a
     assert.equal(defaults.settings.newsEnabled, true)
     assert.equal(defaults.settings.internshipsEnabled, true)
     const contentTrack = defaults.domains.find(item => item.name === 'Content Creation')
-    assert.equal(contentTrack.recordedClassesEnabled, false)
+    assert.equal(contentTrack.recordedClassesEnabled, true)
     assert.equal(contentTrack.liveClassEnabled, true)
     for (const field of ['classTitle', 'meetingUrl', 'date', 'startTime', 'description', 'classActive']) assert.equal(contentTrack[field], contentLiveSettings[field], `Content Creation live-class setting ${field} remains unchanged`)
+    await ensureDomains()
     assert.equal((await request(`/admin/internship-domains/${contentTrack._id}`, 'PATCH', { recordedClassesEnabled: true })).status, 200)
     await ensureDomains()
     assert.equal((await request('/admin/internship-domains')).data.find(item => item.name === 'Content Creation').recordedClassesEnabled, true)
@@ -76,7 +107,8 @@ test('central admin management preserves data and enforces public availability a
     assert.equal((await InternshipDomain.findById(untouchedDomain._id).lean()).meetingUrl, 'https://example.test/unchanged')
     assert.equal((await InternshipDomain.findById(untouchedDomain._id).lean()).recordedClassesEnabled, true)
     assert.equal((await request(`/admin/internship-domains/${cyberTrack._id}`, 'PATCH', { liveClassEnabled: true, recordedClassesEnabled: true })).status, 200)
-    assert.equal((await request('/configuration')).data.domains.find(item => item.name === 'Cyber Security').meetingUrl, cyberUrl)
+    assert.equal((await request('/configuration')).data.domains.find(item => item.name === 'Cyber Security').meetingUrl, '')
+    assert.equal((await request('/admin/internship-domains')).data.find(item => item.name === 'Cyber Security').meetingUrl, cyberUrl)
     assert.equal((await request('/configuration')).data.domains.find(item => item.name === 'Content Creation').recordedClassesEnabled, false)
     // Delete only in this isolated test database, never the configured application database.
     await WebsiteConfig.deleteOne({ _id: 'website' })
@@ -84,13 +116,14 @@ test('central admin management preserves data and enforces public availability a
     assert.ok(simultaneous.every(response => response.status === 200 && response.success))
     assert.equal(await WebsiteConfig.countDocuments(), 1, 'Concurrent initialization creates one document')
     assert.equal(defaults.settings.projectsEnabled, true)
-    const originalMeeting = liveClasses.find(item => item.name === 'Content Creation').meetLink
-    assert.equal(defaults.domains.find(item => item.name === 'Content Creation').meetingUrl, originalMeeting)
+    assert.equal(defaults.domains.find(item => item.name === 'Content Creation').meetingUrl, '')
     const track = (await request('/admin/internship-domains')).data.find(item => item.name === 'Content Creation')
+    assert.equal(track.meetingUrl, liveClasses.find(item => item.name === 'Content Creation').meetLink)
     assert.equal((await request(`/admin/internship-domains/${track._id}`, 'PATCH', { meetingUrl: 'javascript:alert(1)' })).status, 400)
     assert.equal((await request(`/admin/internship-domains/${track._id}`, 'PATCH', { classTitle: 'Updated class', meetingUrl: 'https://example.test/meeting', description: 'New session', date: '2026-10-01', startTime: '10:30' })).status, 200)
     await ensureDomains()
-    assert.equal((await request('/configuration')).data.domains.find(item => item.name === track.name).meetingUrl, 'https://example.test/meeting')
+    assert.equal((await request('/configuration')).data.domains.find(item => item.name === track.name).meetingUrl, '')
+    assert.equal((await request('/admin/internship-domains')).data.find(item => item.name === track.name).meetingUrl, 'https://example.test/meeting')
 
     const project = { title: 'Managed project', slug: 'managed-project', description: 'Test project', domain: 'Software', level: 'Beginner', projectType: 'Mini Project', price: 3000, published: false, available: true }
     const created = await request('/admin/projects', 'POST', project)
@@ -143,7 +176,8 @@ test('central admin management preserves data and enforces public availability a
     const disabled = (await request('/configuration')).data
     assert.equal(disabled.settings.newsEnabled, false)
     assert.equal(disabled.settings.techNewsEnabled, true, 'Individual switches retain their saved values')
-    assert.equal(disabled.domains.find(item => item.name === track.name).meetingUrl, 'https://example.test/meeting')
+    assert.equal(disabled.domains.find(item => item.name === track.name).meetingUrl, '')
+    assert.equal((await request('/admin/internship-domains')).data.find(item => item.name === track.name).meetingUrl, 'https://example.test/meeting')
     assert.equal((await request('/admin/configuration/settings', 'PUT', { newsEnabled: 'false' })).status, 400)
     await request('/admin/configuration/settings', 'PUT', { newsEnabled: true, internshipsEnabled: true })
     await request(`/admin/internship-domains/${track._id}`, 'PATCH', { applicationsOpen: false })
@@ -189,21 +223,45 @@ test('central admin management preserves data and enforces public availability a
     const approved = await request(`/admin/internships/${matchedApplication.data._id}/decision`, 'PATCH', { decision: 'Approved', batchId: String(batch._id) })
     assert.equal(approved.status, 200, JSON.stringify(approved))
     assert.equal(approved.data.application.status, 'Approved')
-    assert.equal(await BatchEnrollment.countDocuments({ application: matchedApplication.data._id, status: 'Enrolled' }), 1)
-    assert.equal((await InternshipBatch.findById(batch._id)).enrollmentCount, 1)
+    assert.equal(await BatchEnrollment.countDocuments({ application: matchedApplication.data._id, status: 'Enrolled' }), 0)
+    assert.equal((await InternshipBatch.findById(batch._id)).enrollmentCount, 0)
     const refreshedApplications = await request('/admin/internships')
     const refreshedApproval = refreshedApplications.data.find(item => item._id === matchedApplication.data._id)
     assert.equal(refreshedApproval.status, 'Approved', 'Approval status persists when applications are fetched again')
-    assert.equal(refreshedApproval.assignedBatch.name, batch.name, 'Refreshed application includes its assigned batch')
-    assert.equal(refreshedApproval.assignedBatch.code, batch.code)
-    assert.equal((await request('/student/dashboard', 'GET', undefined, { Cookie: cookie })).data.liveClassUrl, 'https://example.test/meeting')
+    assert.equal((await request('/student/dashboard', 'GET', undefined, { Cookie: cookie })).data.liveClassUrl, null, 'Application approval alone does not unlock live classes')
     await request(`/admin/internship-domains/${track._id}`, 'PATCH', { recordedClassesEnabled: true })
-    assert.equal((await request('/content-creation/videos', 'GET', undefined, { Cookie: cookie })).status, 200)
+    assert.equal((await request('/content-creation/videos', 'GET', undefined, { Cookie: cookie })).status, 403, 'Application approval alone does not unlock recorded classes')
+    const learnerStudent = await Student.findOne({ email: registration.email })
+    const assign = await request(`/admin/learning/batches/${batch._id}/students`, 'POST', { studentId: learnerStudent.studentId, applicationId: matchedApplication.data._id })
+    assert.equal(assign.status, 201)
+    assert.equal(await BatchEnrollment.countDocuments({ student: learnerStudent._id, status: 'Enrolled' }), 1)
+    assert.equal((await InternshipBatch.findById(batch._id)).enrollmentCount, 1)
     assert.equal((await request(`/admin/internships/${matchedApplication.data._id}/decision`, 'PATCH', { decision: 'Approved', batchId: String(batch._id) })).status, 200)
-    assert.equal(await BatchEnrollment.countDocuments({ application: matchedApplication.data._id, status: 'Enrolled' }), 1, 'Repeated approval does not duplicate enrollment')
-    await request(`/admin/internship-domains/${track._id}`, 'PATCH', { classActive: false })
+    assert.equal(await BatchEnrollment.countDocuments({ student: learnerStudent._id, status: 'Enrolled' }), 1, 'Repeated approval does not duplicate enrollment')
+    await BatchEnrollment.updateOne(
+      { _id: assign.data._id },
+      {
+        $set: {
+          paymentStatus: 'PAID',
+          paymentMode: 'test',
+          learningAccessStatus: 'UNLOCKED',
+          testPayment: {
+            status: 'Paid',
+            orderId: 'order_mgmtcontent',
+            paymentId: 'pay_mgmtcontent',
+            amount: 49900,
+            currency: 'INR',
+            verifiedAt: new Date(),
+          },
+        },
+      }
+    )
     assert.equal((await request('/student/dashboard', 'GET', undefined, { Cookie: cookie })).data.liveClassUrl, 'https://example.test/meeting')
-    assert.equal((await request('/configuration')).data.domains.find(item => item.name === track.name).meetingUrl, 'https://example.test/meeting')
+    assert.equal((await request('/content-creation/videos', 'GET', undefined, { Cookie: cookie })).status, 200)
+    await request(`/admin/internship-domains/${track._id}`, 'PATCH', { classActive: false })
+    assert.equal((await request('/student/dashboard', 'GET', undefined, { Cookie: cookie })).data.liveClassUrl, null)
+    assert.equal((await request('/configuration')).data.domains.find(item => item.name === track.name).meetingUrl, '')
+    assert.equal((await request('/admin/internship-domains')).data.find(item => item.name === track.name).meetingUrl, 'https://example.test/meeting')
     await request(`/admin/internship-domains/${track._id}`, 'PATCH', { classActive: true })
     await request(`/admin/internship-domains/${track._id}`, 'PATCH', { liveClassEnabled: false, recordedClassesEnabled: false })
     assert.equal((await request('/student/dashboard', 'GET', undefined, { Cookie: cookie })).data.liveClassUrl, null)
@@ -222,7 +280,7 @@ test('central admin management preserves data and enforces public availability a
     assert.equal((await request('/student/login', 'POST', { email: registration.email, password, rememberMe: false })).status, 401)
     await request(`/admin/students/${studentId}/account-status`, 'PATCH', { accountStatus: 'active' })
     assert.equal((await request('/student/me', 'GET', undefined, { Cookie: cookie })).status, 401)
-    assert.equal((await request('/student/login', 'POST', { email: registration.email, password, rememberMe: false })).status, 200)
+    assert.equal((await request('/student/login', 'POST', { email: registration.email, password, rememberMe: false }, { Cookie: login.deviceCookie })).status, 200)
 
     const announcement = await request('/admin/announcements', 'POST', { title: 'Hello', message: 'Welcome interns', type: 'Information', active: true })
     assert.equal(announcement.status, 201)
@@ -248,24 +306,49 @@ test('central admin management preserves data and enforces public availability a
     assert.equal((await request('/student/register', 'POST', cyberRegistration)).status, 201)
     const cyberStudent = await Student.findOne({ email: cyberRegistration.email })
     const cyberBatch = await InternshipBatch.create({ name: 'Cyber Security Test Batch', domain: 'Cyber Security', code: 'CS-APPROVAL-TEST', startDate: new Date(Date.now() + 86400000), endDate: new Date(Date.now() + 30 * 86400000), mentor: 'Test Mentor', maxStudents: 5, status: 'Active', enabled: true })
-    await BatchEnrollment.create({ student: cyberStudent._id, batch: cyberBatch._id })
+    const cyberEnrollment = await BatchEnrollment.create({ student: cyberStudent._id, batch: cyberBatch._id })
     const cyberLogin = await request('/student/login', 'POST', { email: cyberRegistration.email, password, rememberMe: true })
     assert.equal(cyberLogin.status, 200)
     const cyberCookie = cyberLogin.cookie.split(';')[0]
+    const unpaidCyber = (await request('/student/dashboard', 'GET', undefined, { Cookie: cyberCookie })).data
+    assert.equal(unpaidCyber.liveClassUrl, null)
+    assert.equal(unpaidCyber.recordedClassesAvailable, false)
+    await BatchEnrollment.updateOne(
+      { _id: cyberEnrollment._id },
+      {
+        $set: {
+          paymentStatus: 'PAID',
+          paymentMode: 'test',
+          learningAccessStatus: 'UNLOCKED',
+          testPayment: {
+            status: 'Paid',
+            orderId: 'order_mgmtcyber',
+            paymentId: 'pay_mgmtcyber',
+            amount: 49900,
+            currency: 'INR',
+            verifiedAt: new Date(),
+          },
+        },
+      }
+    )
     const cyberDashboard = (await request('/student/dashboard', 'GET', undefined, { Cookie: cyberCookie })).data
     assert.equal(cyberDashboard.liveClassUrl, cyberUrl)
     assert.equal(cyberDashboard.recordedClassesAvailable, true)
     await request(`/admin/internship-domains/${cyberTrack._id}`, 'PATCH', { meetingUrl: '' })
     assert.equal((await request('/student/dashboard', 'GET', undefined, { Cookie: cyberCookie })).data.liveClassUrl, null)
     await request(`/admin/internship-domains/${cyberTrack._id}`, 'PATCH', { meetingUrl: cyberUrl })
-    assert.equal((await request('/configuration')).data.domains.find(item => item.name === 'Cyber Security').meetingUrl, cyberUrl)
+    assert.equal((await request('/configuration')).data.domains.find(item => item.name === 'Cyber Security').meetingUrl, '')
+    assert.equal((await request('/admin/internship-domains')).data.find(item => item.name === 'Cyber Security').meetingUrl, cyberUrl)
     assert.equal((await request('/admin/profile')).data.email, 'admin@example.test')
     assert.ok(await AdminActivity.countDocuments() > 0)
     assert.ok(!JSON.stringify((await request('/admin/activity')).data).includes(password))
     assert.equal(await InternshipApplication.countDocuments(), 4)
     assert.equal(await InternshipDomain.countDocuments(), liveClasses.length)
   } finally {
-    if (server) await new Promise(resolve => server.close(resolve))
-    try { if (mongoose.connection.name === dbName) await mongoose.connection.dropDatabase() } finally { await mongoose.disconnect() }
+    if (server) {
+      server.closeAllConnections?.()
+      await new Promise(resolve => server.close(resolve))
+    }
+    try { if (ownedMongo && mongoose.connection.readyState === 1 && mongoose.connection.name === dbName && mongoose.connection.host === '127.0.0.1') await mongoose.connection.dropDatabase() } finally { await mongoose.disconnect(); await mongo?.stop() }
   }
 })

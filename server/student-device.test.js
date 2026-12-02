@@ -1,17 +1,45 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import express from 'express'
-import mongoose from 'mongoose'
-import { env } from './config/env.js'
-import { createStudentRouter } from './routes/student.js'
-import { Student } from './models/student.js'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+const suppliedUri = process.env.INNOVIX_TEST_MONGO_URI || process.env.MONGODB_URI || ''
+if (suppliedUri || process.env.INNOVIX_REQUIRE_EXPLICIT_MONGO === 'true') {
+  throw new Error('Refusing non-isolated or production MongoDB URI')
+}
+for (const key of Object.keys(process.env)) {
+  if (/MONGODB|DOTENV/i.test(key)) delete process.env[key]
+}
+process.env.DOTENV_CONFIG_PATH = join(tmpdir(), `innovix-no-env-${randomUUID()}`)
+process.env.DOTENV_CONFIG_OVERRIDE = 'false'
+process.env.NODE_ENV = 'test'
+process.env.RUN_STARTUP_INITIALIZATION = 'false'
+process.env.MONGOMS_RUNTIME_DOWNLOAD = 'false'
+process.env.JWT_SECRET ||= 'isolated-test-jwt-secret-0123456789abcdef'
+process.env.CLIENT_URL ||= 'http://127.0.0.1:5174'
+
+const [{ default: express }, { default: mongoose }, { MongoMemoryReplSet }] = await Promise.all([
+  import('express'),
+  import('mongoose'),
+  import('mongodb-memory-server'),
+])
+const { env } = await import('./config/env.js')
+const { createStudentRouter } = await import('./routes/student.js')
+const { Student } = await import('./models/student.js')
 
 test('one active browser and new-device OTP: delivery, binding, limits, expiry, replay and revocation', async () => {
   const dbName = `idt_${randomUUID().replaceAll('-', '')}`
-  let server, code, emailAvailable = true, deliveryFails = false
+  let server, mongo, ownedMongo = false, code, emailAvailable = true, deliveryFails = false
   try {
-    await mongoose.connect('mongodb://127.0.0.1:27017', { dbName })
+    // Always own the database lifecycle; never reuse even a caller-supplied local database.
+    mongo = await MongoMemoryReplSet.create({ replSet: { count: 1, ip: '127.0.0.1' } })
+    const targetUri = mongo.getUri()
+    assert.match(targetUri, /^mongodb:\/\/127\.0\.0\.1:\d+\//, 'Disposable localhost MongoDB URI is required')
+    ownedMongo = Boolean(mongo.servers?.length && targetUri)
+    assert.equal(ownedMongo, true)
+    await mongoose.connect(targetUri, { dbName })
+    assert.ok((await mongoose.connection.db.admin().command({ hello: 1 })).setName, 'Transactions require a replica set')
     const app = express(); app.use(express.json())
     app.use('/student', createStudentRouter({ emailConfigured: () => emailAvailable, sendDeviceEmail: async (_email, value) => { if (deliveryFails) throw Error('mock mail outage'); code = value } }))
     server = app.listen(0, '127.0.0.1'); await new Promise(resolve => server.once('listening', resolve))
@@ -53,8 +81,12 @@ test('one active browser and new-device OTP: delivery, binding, limits, expiry, 
     const statuses = await Promise.all(concurrent.map(item => call('/me', null, item.session).then(x => x.status)))
     assert.deepEqual(statuses.sort(), [200, 401], 'Concurrent logins leave exactly one usable session')
   } finally {
-    if (server) await new Promise(resolve => server.close(resolve))
-    if (mongoose.connection.name === dbName && dbName.startsWith('idt_')) await mongoose.connection.dropDatabase()
+    if (server) {
+      server.closeAllConnections?.()
+      await new Promise(resolve => server.close(resolve))
+    }
+    if (ownedMongo && mongoose.connection.readyState === 1 && mongoose.connection.name === dbName && mongoose.connection.host === '127.0.0.1' && dbName.startsWith('idt_')) await mongoose.connection.dropDatabase()
     await mongoose.disconnect()
+    await mongo?.stop()
   }
 })

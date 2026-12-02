@@ -4,19 +4,39 @@ import { randomUUID, randomBytes } from 'node:crypto'
 import { mkdtemp, rm, readdir } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import mongoose from 'mongoose'
-import express from 'express'
-import bcrypt from 'bcryptjs'
-import { env } from './config/env.js'
-import { Student, StudentSession } from './models/student.js'
-import { Admin, Enquiry, InternshipApplication } from './models/index.js'
-import { WebsiteConfig, InternshipDomain, ensureDomains } from './models/management.js'
-import { InternshipBatch, BatchEnrollment, InternshipTask, TaskSubmission, Certificate, StudentNotification, LearningActivity, VideoProgress, LearningFile, initializeLearningModels } from './models/learning.js'
-import { ContentVideo } from './models/content-video.js'
-import { csrfFor, hashToken, studentCookieName } from './middleware/student-auth.js'
-import adminRoutes from './routes/admin.js'
-import { batchProgress, daysUntil } from '../shared/learning.js'
-import { mergeRanges, achievements } from './controllers/learning-progress.js'
+
+if (process.env.MONGODB_URI || process.env.INNOVIX_REQUIRE_EXPLICIT_MONGO === 'true') {
+  throw new Error('Test requires a test-owned disposable MongoMemoryReplSet and refuses external MongoDB URIs')
+}
+for (const key of Object.keys(process.env)) {
+  if (/MONGODB|MONGOMS|RAZORPAY|PAYMENT|DOTENV/i.test(key)) delete process.env[key]
+}
+process.env.DOTENV_CONFIG_PATH = path.join(os.tmpdir(), `innovix-no-env-${randomUUID()}`)
+process.env.DOTENV_CONFIG_OVERRIDE = 'false'
+process.env.NODE_ENV = 'test'
+process.env.RUN_STARTUP_INITIALIZATION = 'false'
+process.env.MONGOMS_RUNTIME_DOWNLOAD = 'false'
+process.env.JWT_SECRET = 'isolated-test-jwt-secret-0123456789abcdef'
+process.env.CLIENT_URL = 'http://127.0.0.1:5174'
+
+const [{ default: mongoose }, { default: express }, { default: bcrypt }, { MongoMemoryReplSet }] = await Promise.all([
+  import('mongoose'),
+  import('express'),
+  import('bcryptjs'),
+  import('mongodb-memory-server'),
+])
+const { env } = await import('./config/env.js')
+const { Student, StudentSession } = await import('./models/student.js')
+const { Admin, Enquiry, InternshipApplication } = await import('./models/index.js')
+const { WebsiteConfig, InternshipDomain, ensureDomains } = await import('./models/management.js')
+const { InternshipBatch, BatchEnrollment, InternshipTask, TaskSubmission, Certificate, StudentNotification, LearningActivity, VideoProgress, LearningFile, initializeLearningModels } = await import('./models/learning.js')
+const { ContentVideo } = await import('./models/content-video.js')
+const { csrfFor, hashToken, studentCookieName } = await import('./middleware/student-auth.js')
+const adminRoutes = (await import('./routes/admin.js')).default
+const studentRoutes = (await import('./routes/student.js')).default
+const { contentVideoPublicRoutes } = await import('./routes/content-videos.js')
+const { batchProgress, daysUntil } = await import('../shared/learning.js')
+const { mergeRanges, achievements } = await import('./controllers/learning-progress.js')
 
 test('date progress, playback ranges and activity achievements use real bounded values', () => {
   assert.deepEqual(batchProgress({ startDate: '2026-01-01', endDate: '2026-01-11' }, new Date('2026-01-06')), { daysCompleted: 5, daysRemaining: 5, totalDays: 10, percent: 50 })
@@ -38,16 +58,21 @@ test('complete learning API workflows, isolated ownership, history, verification
   process.env.LEARNING_STORAGE_DIR = directory
   const { learningStudentRoutes, learningAdminRoutes, certificatePublicRoutes } = await import('./routes/learning.js')
   const { validateLearningFile } = await import('./storage/learning-files.js')
-  let server
+  let server, mongo, ownedMongo = false
   try {
-    await mongoose.connect(env.mongoUri, { dbName, serverSelectionTimeoutMS: 15000 })
+    mongo = await MongoMemoryReplSet.create({ replSet: { count: 1, ip: '127.0.0.1' } })
+    const mongoUri = mongo.getUri()
+    assert.match(mongoUri, /^mongodb:\/\/127\.0\.0\.1:\d+\//)
+    ownedMongo = Boolean(mongo.servers?.length && mongoUri)
+    assert.equal(ownedMongo, true)
+    await mongoose.connect(mongoUri, { dbName, serverSelectionTimeoutMS: 10000 })
     await Promise.all([initializeLearningModels(), Student.init(), StudentSession.init(), Admin.init(), ContentVideo.init()])
     await ensureDomains()
     await InternshipDomain.updateOne({ name: 'Content Creation' }, { $set: { recordedClassesEnabled: true } })
     const password = 'Learn@Code9'
     await Admin.create({ email: 'admin@example.test', passwordHash: await bcrypt.hash(password, 4) })
     const app = express(); app.use(express.json())
-    app.use('/api/admin/learning', learningAdminRoutes); app.use('/api/student/learning', learningStudentRoutes); app.use('/api/certificates/verify', certificatePublicRoutes); app.use('/api/admin', adminRoutes)
+    app.use('/api/admin/learning', learningAdminRoutes); app.use('/api/student/learning', learningStudentRoutes); app.use('/api/certificates/verify', certificatePublicRoutes); app.use('/api/admin', adminRoutes); app.use('/api/student', studentRoutes); app.use('/api/content-creation/videos', contentVideoPublicRoutes)
     app.use((error, _req, res, _next) => res.status(500).json({ success: false, message: error.message }))
     server = app.listen(0, '127.0.0.1'); await new Promise(resolve => server.once('listening', resolve))
     const base = `http://127.0.0.1:${server.address().port}/api`
@@ -66,6 +91,7 @@ test('complete learning API workflows, isolated ownership, history, verification
       const student = await Student.create({ fullName: `Test Learner ${index}`, email: `learner${index}@example.test`, phone: '+919876543210', college: 'Test College', course: 'BSc', yearOfStudy: 'Final Year', internshipDomain: domain, passwordHash: await bcrypt.hash(password, 4) })
       const token = randomBytes(32).toString('hex')
       await StudentSession.create({ student: student._id, tokenHash: hashToken(token), authVersion: 0, expiresAt: new Date(Date.now() + 3600000) })
+      await Student.updateOne({ _id: student._id }, { $set: { activeSessionHash: hashToken(token) } })
       fixtures.push({ student, headers: { Cookie: `${studentCookieName()}=${token}`, 'X-CSRF-Token': csrfFor(token) } })
     }
     const [a, b, outsider] = fixtures
@@ -81,14 +107,34 @@ test('complete learning API workflows, isolated ownership, history, verification
     assert.equal(assigned.status, 201, JSON.stringify(assigned))
     assert.equal((await InternshipApplication.findById(application._id)).status, 'Joined')
     assert.equal((await admin(`/batches/${batch._id}/students`, 'POST', { studentId: b.student.studentId })).status, 409, 'Capacity is enforced')
-    assert.equal((await studentCall(a, '/progress')).data.enrollment.batch.code, batch.code)
-    assert.equal((await studentCall(b, '/progress')).data.enrollment, null)
+    assert.equal((await studentCall(a, '/progress')).status, 403, 'Admin enrollment alone must not unlock learning without verified payment')
+    assert.equal((await studentCall(b, '/progress')).status, 403, 'Students without a verified enrollment cannot access learning progress')
     assert.equal((await admin(`/batches/${second._id}/students`, 'POST', { studentId: a.student.studentId })).status, 409)
     assert.equal((await admin(`/batches/${second._id}/students`, 'POST', { studentId: a.student.studentId, transfer: true })).status, 201)
     assert.equal((await BatchEnrollment.findById(assigned.data._id)).status, 'Transferred')
     assert.equal((await InternshipBatch.findById(batch._id)).enrollmentCount, 0)
     const back = await admin(`/batches/${batch._id}/students`, 'POST', { studentId: a.student.studentId, transfer: true })
     assert.equal(back.status, 201)
+    await BatchEnrollment.updateOne(
+      { _id: back.data._id },
+      {
+        $set: {
+          paymentStatus: 'PAID',
+          paymentMode: 'test',
+          learningAccessStatus: 'UNLOCKED',
+          testPayment: {
+            status: 'Paid',
+            orderId: 'order_learningfixture',
+            paymentId: 'pay_learningfixture',
+            amount: 49900,
+            currency: 'INR',
+            verifiedAt: new Date(),
+          },
+        },
+      }
+    )
+    assert.equal((await studentCall(a, '/progress')).data.enrollment.batch.code, batch.code)
+    assert.equal((await studentCall(b, '/progress')).status, 403)
     const draft = (await admin('/batches', 'POST', { ...batchBody, code: 'CC-DRAFT', status: 'Draft' })).data
     assert.equal((await admin(`/batches/${draft._id}`, 'DELETE')).status, 200)
     assert.equal((await admin(`/batches/${batch._id}`, 'DELETE')).status, 409)
@@ -98,28 +144,28 @@ test('complete learning API workflows, isolated ownership, history, verification
     const taskBody = { title: 'Create a short film', description: 'Show your storytelling skills.', instructions: 'Explain your approach.', domain: 'Content Creation', scope: 'Batch', batch: batch._id, assignedDate: days(-5), dueDate: days(-2), maximumMarks: 100, methods: ['text', 'github', 'demo', 'file'], required: true, status: 'Published' }
     const taskResult = await admin('/tasks', 'POST', taskBody); assert.equal(taskResult.status, 200, JSON.stringify(taskResult)); const task = taskResult.data
     assert.equal((await studentCall(a, '/tasks')).data.length, 1)
-    assert.equal((await studentCall(b, '/tasks')).data.length, 0)
-    assert.equal((await studentCall(outsider, '/tasks')).data.length, 0)
-    assert.equal((await studentCall(b, `/tasks/${task._id}/submit`, 'POST', { text: 'Not mine' })).status, 404)
+    assert.equal((await studentCall(b, '/tasks')).status, 403)
+    assert.equal((await studentCall(outsider, '/tasks')).status, 403)
+    assert.equal((await studentCall(b, `/tasks/${task._id}/submit`, 'POST', { text: 'Not mine' })).status, 403)
     assert.equal((await call(`/student/learning/tasks/${task._id}/submit`, 'POST', { text: 'CSRF test' }, { Cookie: a.headers.Cookie })).status, 403)
     assert.equal((await studentCall(a, `/tasks/${task._id}/submit`, 'POST', {})).status, 400)
     const personal = await admin('/tasks', 'POST', { ...taskBody, scope: 'Student', batch: undefined, student: String(a.student._id), required: false, title: 'Personal task', status: 'Draft' })
     assert.equal((await studentCall(a, '/tasks')).data.length, 1)
     await admin(`/tasks/${personal.data._id}`, 'PATCH', { status: 'Published' })
     assert.equal((await studentCall(a, '/tasks')).data.length, 2)
-    assert.equal((await studentCall(b, '/tasks')).data.length, 0)
+    assert.equal((await studentCall(b, '/tasks')).status, 403)
     const domain = await admin('/tasks', 'POST', { ...taskBody, title: 'Domain task', scope: 'Domain', batch: undefined, required: false })
-    assert.equal((await studentCall(b, '/tasks')).data.length, 0, 'Students without an approved enrollment cannot access domain tasks')
-    assert.equal((await studentCall(outsider, '/tasks')).data.length, 0)
+    assert.equal((await studentCall(b, '/tasks')).status, 403, 'Students without verified enrollment cannot access domain tasks')
+    assert.equal((await studentCall(outsider, '/tasks')).status, 403)
 
     const upload = async (who, data, name, adminUpload = false) => {
       const r = await fetch(`${base}/${adminUpload ? 'admin' : 'student'}/learning/tasks/${task._id}/file`, { method: 'PUT', headers: { 'Content-Type': 'application/octet-stream', 'X-File-Name': encodeURIComponent(name), Origin: new URL(env.clientUrl).origin, ...(adminUpload ? { Authorization: `Bearer ${adminToken}` } : who.headers) }, body: data }); return { status: r.status, ...await r.json() }
     }
-    assert.equal((await upload(b, 'Private', 'notes.txt')).status, 404)
+    assert.equal((await upload(b, 'Private', 'notes.txt')).status, 403)
     assert.equal((await upload(a, 'MZ executable', 'fake.pdf')).status, 400)
     assert.equal((await upload(a, 'notes', '../notes.txt')).status, 400)
     const file = await upload(a, 'My original research notes.', 'notes.txt'); assert.equal(file.status, 201, JSON.stringify(file)); assert.ok(!JSON.stringify(file).includes('filename'))
-    const privateFile = await fetch(`${base}/student/learning/files/${file.data._id}`, { headers: b.headers }); assert.equal(privateFile.status, 404)
+    const privateFile = await fetch(`${base}/student/learning/files/${file.data._id}`, { headers: b.headers }); assert.equal(privateFile.status, 403)
     const ownFile = await fetch(`${base}/student/learning/files/${file.data._id}`, { headers: a.headers }); assert.equal(ownFile.status, 200); assert.equal(await ownFile.text(), 'My original research notes.')
     assert.ok(ownFile.headers.get('content-disposition').startsWith('attachment'))
     const teacherFile = await upload(null, 'Reference material', 'reference.txt', true); assert.equal(teacherFile.status, 201)
@@ -142,11 +188,11 @@ test('complete learning API workflows, isolated ownership, history, verification
     assert.equal((await LearningActivity.find({ student: a.student._id, type: 'task-submitted' })).length, 1, 'Resubmissions do not farm XP')
     const progress = (await studentCall(a, '/progress')).data
     assert.equal(progress.tasksAssigned, 3); assert.equal(progress.tasksCompleted, 1); assert.equal(progress.eligibility.eligible, false)
-    assert.equal((await studentCall(b, '/progress?student=' + a.student._id)).data.tasksCompleted, 0)
+    assert.equal((await studentCall(b, '/progress?student=' + a.student._id)).status, 403)
     assert.equal((await admin('/certificates', 'POST', { enrollment: back.data._id, type: 'Internship Certificate' })).status, 409)
 
     const video = await ContentVideo.create({ title: 'Test class', module: 'Intro', description: 'Learning', publishDate: days(-1), status: 'published', videoFile: 'test.mp4', duration: 10 })
-    assert.equal((await studentCall(outsider, `/videos/${video._id}/progress`, 'POST', { position: 0 })).status, 404)
+    assert.equal((await studentCall(outsider, `/videos/${video._id}/progress`, 'POST', { position: 0 })).status, 403)
     assert.equal((await studentCall(a, `/videos/${video._id}/progress`, 'POST', { position: 0 })).status, 200)
     assert.equal((await studentCall(a, `/videos/${video._id}/progress`, 'POST', { position: 10 })).data.completed, false, 'Instant seeking is not completion')
     await VideoProgress.updateOne({ student: a.student._id, video: video._id }, { $set: { position: 0, sampledAt: new Date(Date.now() - 10000) } })
@@ -168,7 +214,7 @@ test('complete learning API workflows, isolated ownership, history, verification
     assert.equal((await call('/certificates/verify/does-not-exist')).status, 404)
     await admin(`/certificates/${cert.data._id}/revoke`, 'POST', {})
     assert.equal((await call(`/certificates/verify/${cert.data.certificateId}`)).data.status, 'Revoked')
-    assert.equal((await studentCall(b, '/progress')).data.certificates.length, 0)
+    assert.equal((await studentCall(b, '/progress')).status, 403)
 
     const inbox = await studentCall(a, '/notifications'); assert.equal(inbox.status, 200, JSON.stringify(inbox)); assert.ok(inbox.data.items.some(item => item.title === 'Batch Assigned')); assert.ok(inbox.data.unreadCount > 0)
     const notification = inbox.data.items[0]
@@ -182,7 +228,9 @@ test('complete learning API workflows, isolated ownership, history, verification
     assert.equal((await admin('/notifications', 'POST', { student: String(b.student._id), title: 'Bad', message: 'Bad', href: 'https://external.test' })).status, 400)
     const xp = (await studentCall(a, '/gamification')).data; assert.ok(xp.xp > 0); assert.ok(xp.badges.includes('First Task Submitted')); assert.ok(xp.badges.includes('Internship Completed'))
     const leaderboard = (await studentCall(a, '/leaderboard')).data; assert.ok(leaderboard.length); assert.deepEqual(Object.keys(leaderboard[0]).sort(), ['studentId', 'xp'])
-    await studentCall(a, '/leaderboard-preference', 'PUT', { excluded: true }); assert.ok(!(await studentCall(b, '/leaderboard')).data.some(item => item.studentId === a.student.studentId))
+    await studentCall(a, '/leaderboard-preference', 'PUT', { excluded: true })
+    assert.equal((await studentCall(b, '/leaderboard')).status, 403)
+    assert.ok(!(await studentCall(a, '/leaderboard')).data.some(item => item.studentId === a.student.studentId))
 
     const lead = await Enquiry.create({ studentName: 'Customer', email: 'customer@example.test', projectTitle: 'Requested project' })
     const updatedLead = await admin(`/leads/${lead._id}`, 'PATCH', { status: 'Payment Pending', note: 'Awaiting confirmation', followUpDate: days(-1) }); assert.equal(updatedLead.status, 200)
@@ -207,7 +255,7 @@ test('complete learning API workflows, isolated ownership, history, verification
     // Historical completed batches remain and no production data is touched.
     assert.equal((await InternshipBatch.findById(batch._id)).name, batchBody.name)
     await admin(`/tasks/${domain.data._id}`, 'PATCH', { status: 'Closed' })
-    assert.equal((await studentCall(b, `/tasks/${domain.data._id}/submit`, 'POST', { text: 'Too late' })).status, 404)
+    assert.equal((await studentCall(b, `/tasks/${domain.data._id}/submit`, 'POST', { text: 'Too late' })).status, 403)
     const attempts = await Promise.all([a, b].map(who => admin(`/batches/${second._id}/students`, 'POST', { studentId: who.student.studentId })))
     assert.deepEqual(attempts.map(result => result.status).sort(), [201, 409], 'Concurrent requests cannot overbook the last seat')
     assert.equal((await InternshipBatch.findById(second._id)).enrollmentCount, 1)
@@ -216,8 +264,11 @@ test('complete learning API workflows, isolated ownership, history, verification
     assert.equal((await BatchEnrollment.findById(winner._id)).status, 'Removed')
     assert.equal((await InternshipBatch.findById(second._id)).enrollmentCount, 0)
   } finally {
-    if (server) await new Promise(resolve => server.close(resolve))
-    try { if (mongoose.connection.name === dbName) await mongoose.connection.dropDatabase() } finally { await mongoose.disconnect() }
+    if (server) {
+      server.closeAllConnections?.()
+      await new Promise(resolve => server.close(resolve))
+    }
+    try { if (ownedMongo && mongoose.connection.readyState === 1 && mongoose.connection.name === dbName && mongoose.connection.host === '127.0.0.1') await mongoose.connection.dropDatabase() } finally { await mongoose.disconnect(); await mongo?.stop() }
     assert.ok(path.resolve(directory).startsWith(path.join(path.resolve(os.tmpdir()), 'innovix-learning-')), 'Cleanup stays within the generated test directory')
     await rm(directory, { recursive: true, force: true }); delete process.env.LEARNING_STORAGE_DIR
   }

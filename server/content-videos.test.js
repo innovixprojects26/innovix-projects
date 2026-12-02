@@ -4,19 +4,42 @@ import { randomUUID } from 'node:crypto'
 import { mkdtemp, readdir, rm, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import express from 'express'
-import mongoose from 'mongoose'
-import jwt from 'jsonwebtoken'
-import { env } from './config/env.js'
+
+if (process.env.MONGODB_URI || process.env.INNOVIX_REQUIRE_EXPLICIT_MONGO === 'true') {
+  throw new Error('Test requires a test-owned disposable MongoMemoryReplSet and refuses external MongoDB URIs')
+}
+for (const key of Object.keys(process.env)) {
+  if (/MONGODB|MONGOMS|RAZORPAY|PAYMENT|DOTENV/i.test(key)) delete process.env[key]
+}
+process.env.DOTENV_CONFIG_PATH = path.join(os.tmpdir(), `innovix-no-env-${randomUUID()}`)
+process.env.DOTENV_CONFIG_OVERRIDE = 'false'
+process.env.NODE_ENV = 'test'
+process.env.RUN_STARTUP_INITIALIZATION = 'false'
+process.env.MONGOMS_RUNTIME_DOWNLOAD = 'false'
+process.env.JWT_SECRET = 'isolated-test-jwt-secret-0123456789abcdef'
+process.env.CLIENT_URL = 'http://127.0.0.1:5174'
+
+const [{ default: express }, { default: mongoose }, { default: jwt }, { MongoMemoryReplSet }] = await Promise.all([
+  import('express'),
+  import('mongoose'),
+  import('jsonwebtoken'),
+  import('mongodb-memory-server'),
+])
+const { env } = await import('./config/env.js')
 
 test('Content Creation video upload, privacy, playback ranges, ordering and deletion', async () => {
   const storage = await mkdtemp(path.join(os.tmpdir(), 'innovix-content-video-test-'))
   process.env.CONTENT_VIDEO_STORAGE_DIR = storage
   const dbName = `ivt_${randomUUID().replaceAll('-', '')}`
-  let server
+  let server, mongo, ownedMongo = false
   try {
-    assert.ok(env.mongoUri && env.jwtSecret, 'MongoDB and JWT configuration required')
-    await mongoose.connect(env.mongoUri, { dbName, serverSelectionTimeoutMS: 15000 })
+    mongo = await MongoMemoryReplSet.create({ replSet: { count: 1, ip: '127.0.0.1' } })
+    const mongoUri = mongo.getUri()
+    assert.match(mongoUri, /^mongodb:\/\/127\.0\.0\.1:\d+\//)
+    ownedMongo = Boolean(mongo.servers?.length && mongoUri)
+    assert.equal(ownedMongo, true)
+    assert.ok(env.jwtSecret, 'JWT configuration required')
+    await mongoose.connect(mongoUri, { dbName, serverSelectionTimeoutMS: 10000 })
     const { contentVideoAdminRoutes, contentVideoPublicRoutes } = await import('./routes/content-videos.js')
     const { ContentVideo } = await import('./models/content-video.js')
     const { storagePath, matchesSignature, receiveMedia } = await import('./storage/content-videos.js')
@@ -30,15 +53,18 @@ test('Content Creation video upload, privacy, playback ranges, ordering and dele
     const student = await Student.create({ fullName: 'Video Test Student', email: 'video-test@example.invalid', phone: '+919876543210', college: 'Test College', course: 'Media', yearOfStudy: '1st Year', internshipDomain: 'Content Creation', passwordHash: 'test-only-not-a-login-hash' })
     const studentToken = randomUUID().replaceAll('-', '') + randomUUID().replaceAll('-', '')
     await StudentSession.create({ student: student._id, authVersion: 0, tokenHash: hashToken(studentToken), expiresAt: new Date(Date.now() + 600000) })
+    await Student.updateOne({ _id: student._id }, { $set: { activeSessionHash: hashToken(studentToken) } })
     const studentCookie = `${studentCookieName()}=${studentToken}`
     const cyberStudent = await Student.create({ fullName: 'Cyber Test Student', email: 'cyber-test@example.invalid', phone: '+919876543211', college: 'Test College', course: 'Security', yearOfStudy: '1st Year', internshipDomain: 'Cyber Security', passwordHash: 'test-only-not-a-login-hash' })
     const cyberToken = randomUUID().replaceAll('-', '') + randomUUID().replaceAll('-', '')
     await StudentSession.create({ student: cyberStudent._id, authVersion: 0, tokenHash: hashToken(cyberToken), expiresAt: new Date(Date.now() + 600000) })
+    await Student.updateOne({ _id: cyberStudent._id }, { $set: { activeSessionHash: hashToken(cyberToken) } })
     const cyberCookie = `${studentCookieName()}=${cyberToken}`
     const day = 86400000
+    const enrollments = []
     for (const [domain, learner, code] of [['Content Creation', student, 'CV-CC-TEST'], ['Cyber Security', cyberStudent, 'CV-CS-TEST']]) {
       const batch = await InternshipBatch.create({ name: `${domain} Test Batch`, domain, code, startDate: new Date(Date.now() - day), endDate: new Date(Date.now() + 30 * day), mentor: 'Test Mentor', maxStudents: 5, status: 'Active', enabled: true })
-      await BatchEnrollment.create({ student: learner._id, batch: batch._id })
+      enrollments.push(await BatchEnrollment.create({ student: learner._id, batch: batch._id, domain }))
     }
     const app = express()
     app.use(express.json())
@@ -57,6 +83,28 @@ test('Content Creation video upload, privacy, playback ranges, ordering and dele
     const studentJson = async (route, cookie) => {
       const response = await fetch(base + route, { headers: { Cookie: cookie } })
       return { status: response.status, ...(await response.json()) }
+    }
+    assert.equal((await fetch(`${base}${pub}`)).status, 401, 'Unauthenticated student video requests return 401')
+    assert.equal((await studentJson(pub, studentCookie)).status, 403, 'Unpaid enrollments cannot list recorded videos')
+    for (const [index, entry] of enrollments.entries()) {
+      await BatchEnrollment.updateOne(
+        { _id: entry._id },
+        {
+          $set: {
+            paymentStatus: 'PAID',
+            paymentMode: 'test',
+            learningAccessStatus: 'UNLOCKED',
+            testPayment: {
+              status: 'Paid',
+              orderId: `order_cvfixture${index}`,
+              paymentId: `pay_cvfixture${index}`,
+              amount: 49900,
+              currency: 'INR',
+              verifiedAt: new Date(),
+            },
+          },
+        }
+      )
     }
     const fixture = { title: 'Video test', module: 'Storytelling', description: 'Recording test', publishDate: '2026-01-01T00:00:00Z', status: 'draft', duration: 65 }
     assert.equal((await json(admin, 'GET', undefined, false)).status, 401)
@@ -158,11 +206,15 @@ test('Content Creation video upload, privacy, playback ranges, ordering and dele
     assert.equal((await json(`${pub}/${id}/media/video?preview=${preview}`, 'GET', undefined, false)).status, 404)
     assert.equal((await json(`${admin}/invalid`, 'DELETE')).status, 404)
   } finally {
-    if (server) await new Promise((resolve) => server.close(resolve))
+    if (server) {
+      server.closeAllConnections?.()
+      await new Promise((resolve) => server.close(resolve))
+    }
     try {
-      if (mongoose.connection.readyState === 1 && mongoose.connection.name === dbName) await mongoose.connection.dropDatabase()
+      if (ownedMongo && mongoose.connection.readyState === 1 && mongoose.connection.name === dbName && mongoose.connection.host === '127.0.0.1') await mongoose.connection.dropDatabase()
     } finally {
       await mongoose.disconnect()
+      await mongo?.stop()
       await rm(storage, { recursive: true, force: true })
     }
   }
