@@ -21,7 +21,7 @@ test('Navbar puts About first and News before Contact and reuses news/discovery 
     const navbar = render(createElement(Navbar))
     assert.match(navbar, /<option value="light">Light<\/option><option value="dark">Dark<\/option><option value="system" selected="">System<\/option>/)
     const navigation = navbar.match(/<nav id="primary-navigation"[\s\S]*?<div class="mobile-auth">/)[0]
-    assert.deepEqual([...navigation.matchAll(/href="([^"]+)"/g)].map(match => match[1]), ['/about', '/internships', '/domains', '/projects', '/news', '/contact'])
+    assert.deepEqual([...navigation.matchAll(/href="([^"]+)"/g)].map(match => match[1]), ['/about', '/programs/enroll', '/internships', '/domains', '/projects', '/news', '/contact'])
     assert.equal((navbar.match(/href="\/news"/g) || []).length, 1)
     assert.match(navigation, /aria-current="page"[^>]*class="header-news active"[^>]*href="\/news"/)
     assert.equal((navbar.match(/aria-label="Color theme"/g) || []).length, 1)

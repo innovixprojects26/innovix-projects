@@ -331,12 +331,127 @@ export function StudentDashboard({ internshipOnly = false }) {
           </div>
 
           {paid && <StudentLearningProgress />}
+          {!internshipOnly && <StudentProgramsPanel />}
           <TodayTechUpdate />
         </>
       )}
     </section>
   )
 }
+
+function StudentProgramsPanel() {
+  const [programsState, setProgramsState] = useState({ loading: true, data: null, error: '' })
+
+  useEffect(() => {
+    let active = true
+    studentFetch('/student/programs/enrollments')
+      .then(data => {
+        if (active) setProgramsState({ loading: false, data, error: '' })
+      })
+      .catch(err => {
+        if (active) setProgramsState({ loading: false, data: null, error: err.message || '' })
+      })
+    return () => { active = false }
+  }, [])
+
+  const enrollments = programsState.data?.programEnrollments || []
+  const applications = programsState.data?.applications || []
+  if (programsState.loading || programsState.error || (!enrollments.length && !applications.length)) {
+    return null
+  }
+
+  return (
+    <section className="student-programs-panel" aria-label="My Enrolled Programs" style={{ marginTop: 32 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12, marginBottom: 16 }}>
+        <div>
+          <span className="eyebrow">All Programs &amp; Courses</span>
+          <h2 style={{ margin: '4px 0 0' }}>My Enrolled Programs</h2>
+        </div>
+        <Link className="button button-outline" to="/programs/enroll">
+          Explore More Programs <ArrowRight size={15} />
+        </Link>
+      </div>
+
+      {enrollments.length > 0 && (
+        <div className="student-resource-grid">
+          {enrollments.map(item => (
+            <article key={item._id}>
+              <span className="eyebrow">{item.learningMode} {item.programType}</span>
+              <h3>{internshipDisplayName(item.domain)}</h3>
+              <p>
+                <strong>Enrollment:</strong> {item.status} · <strong>Payment:</strong> {item.paymentStatus}
+              </p>
+              {item.batch && (
+                <p>
+                  <strong>Batch:</strong> {item.batch.name} ({item.batch.code})
+                </p>
+              )}
+              {(item.duration || item.classSchedule) && (
+                <p>
+                  {item.duration && <><strong>Duration:</strong> {item.duration} </>}
+                  {item.classSchedule && <>· <strong>Schedule:</strong> {item.classSchedule}</>}
+                </p>
+              )}
+              {item.trainerName && <p><strong>Trainer:</strong> {item.trainerName}</p>}
+              {item.learningMode === 'Offline' && item.offlineLocation && (
+                <p><strong>Classroom Location:</strong> {item.offlineLocation}</p>
+              )}
+              {item.learningMode === 'Offline' && item.attendanceSummary?.totalSessions > 0 && (
+                <p>
+                  <strong>Attendance:</strong> {item.attendanceSummary.attendedSessions} / {item.attendanceSummary.totalSessions} sessions
+                </p>
+              )}
+              <p>
+                <strong>Certificate:</strong> {item.certificateStatus || 'Pending'}
+                {item.placementStatus && item.placementStatus !== 'Not Applicable' && (
+                  <> · <strong>Placement Support:</strong> {item.placementStatus}</>
+                )}
+              </p>
+              {item.learningAccessStatus === 'UNLOCKED' ? (
+                <div>
+                  {item.learningMode === 'Online' && item.onlineClassLink && (
+                    <a className="button button-dark" href={item.onlineClassLink} target="_blank" rel="noopener noreferrer">
+                      Join Program Session
+                    </a>
+                  )}
+                  {(item.learningMaterials || []).length > 0 && (
+                    <ul style={{ marginTop: 10, paddingLeft: 18 }}>
+                      {item.learningMaterials.map((mat, idx) => (
+                        <li key={idx}>
+                          {mat.url ? (
+                            <a href={mat.url} target="_blank" rel="noopener noreferrer">{mat.title} ({mat.type})</a>
+                          ) : (
+                            <span>{mat.title} ({mat.type})</span>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              ) : (
+                <p><strong>Learning Access:</strong> Locked until payment or Admin approval is confirmed.</p>
+              )}
+            </article>
+          ))}
+        </div>
+      )}
+
+      {applications.length > 0 && (
+        <div style={{ marginTop: 18 }}>
+          <h3>Recent Program Enquiries &amp; Applications</h3>
+          <ul>
+            {applications.map(app => (
+              <li key={app._id}>
+                {app.learningMode} {app.programType} — {internshipDisplayName(app.domain)} · Status: <strong>{app.status}</strong>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </section>
+  )
+}
+
 
 export function StudentLiveClass({
   domain,

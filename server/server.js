@@ -1,5 +1,7 @@
 import { learningStudentRoutes, learningAdminRoutes, certificatePublicRoutes } from './routes/learning.js'
+import { programPublicRoutes, programStudentRoutes, programAdminRoutes } from './routes/programs.js'
 import { initializeLearningModels } from './models/learning.js'
+import { initializeProgramModels } from './models/programs.js'
 import { discoverStudentRoutes, discoverAdminRoutes } from './routes/discover.js'
 import { ensureDiscoverCategories } from './models/discover.js'
 import { ensureDomains } from './models/management.js'
@@ -59,6 +61,9 @@ app.use('/api/admin/login', rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, sta
 app.use('/api', ...createApiLimiters())
 app.use('/api/student/learning', learningStudentRoutes)
 app.use('/api/admin/learning', learningAdminRoutes)
+app.use('/api/programs', programPublicRoutes)
+app.use('/api/student/programs', programStudentRoutes)
+app.use('/api/admin/programs', programAdminRoutes)
 app.use('/api/certificates/verify', certificatePublicRoutes)
 app.use('/api/student/discover', discoverStudentRoutes)
 app.use('/api/student', studentRoutes)
@@ -96,6 +101,7 @@ async function start() {
     await ensureDomains()
     await ensureDiscoverCategories()
     await initializeLearningModels()
+    await initializeProgramModels()
   } else {
     console.log('Startup initialization skipped')
   }

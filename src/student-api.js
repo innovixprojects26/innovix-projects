@@ -2,6 +2,12 @@ import { normalizeInternshipDomain } from '../shared/internship-domain.js'
 import { API_BASE } from './api'
 
 export function safeStudentReturnTo(value) {
+  if (typeof value === 'string' && value.startsWith('/programs/enroll') && !value.includes('\\')) {
+    try {
+      const url = new URL(value, 'http://localhost')
+      if (url.origin === 'http://localhost' && url.pathname === '/programs/enroll') return url.pathname + url.search + url.hash
+    } catch { /* Fall back to the dashboard. */ }
+  }
   if (typeof value === 'string' && value.startsWith('/internships/') && !value.includes('\\')) {
     try {
       const url = new URL(value, 'http://localhost')
